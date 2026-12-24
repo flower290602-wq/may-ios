@@ -114,21 +114,48 @@ enum MediaService {
 
     /// Generates a lightweight JPEG thumbnail directly from a file URL using ImageIO (low RAM, EXIF-aware).
     static func makeThumbnailData(from fileURL: URL, maxPixelSize: Int = 360) -> Data? {
-        guard let source = CGImageSourceCreateWithURL(fileURL as CFURL, nil) else {
-            return nil
-        }
-        return makeThumbnailData(from: source, maxPixelSize: maxPixelSize)
+        guard let source = CGImageSourceCreateWithURL(fileURL as CFURL, nil) else { return nil }
+        return makeResizedJPEG(from: source, maxPixelSize: maxPixelSize, quality: 0.78)
     }
 
-    /// Generates a lightweight JPEG thumbnail from Data using ImageIO.
     static func makeThumbnailData(from data: Data, maxPixelSize: Int = 360) -> Data? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
-            return nil
-        }
-        return makeThumbnailData(from: source, maxPixelSize: maxPixelSize)
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return makeResizedJPEG(from: source, maxPixelSize: maxPixelSize, quality: 0.78)
     }
 
-    private static func makeThumbnailData(from source: CGImageSource, maxPixelSize: Int) -> Data? {
+    /// Generates a crisp Retina display-size JPEG (up to 1600px long edge) for instant full-screen viewing.
+    static func makeDisplayData(from fileURL: URL, maxPixelSize: Int = 1600) -> Data? {
+        guard let source = CGImageSourceCreateWithURL(fileURL as CFURL, nil) else { return nil }
+        return makeResizedJPEG(from: source, maxPixelSize: maxPixelSize, quality: 0.88)
+    }
+
+    static func makeDisplayData(from data: Data, maxPixelSize: Int = 1600) -> Data? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return makeResizedJPEG(from: source, maxPixelSize: maxPixelSize, quality: 0.88)
+    }
+
+    /// Decodes a UIImage off the main thread via preparingForDisplay() for zero-hitch 120fps swiping.
+    static func decodeForDisplay(data: Data) -> UIImage? {
+        guard let image = UIImage(data: data) else { return nil }
+        return image.preparingForDisplay() ?? image
+    }
+
+    static func decodeForDisplay(fileURL: URL, maxPixelSize: Int = 2048) -> UIImage? {
+        guard let source = CGImageSourceCreateWithURL(fileURL as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        let img = UIImage(cgImage: cgImage)
+        return img.preparingForDisplay() ?? img
+    }
+
+    private static func makeResizedJPEG(from source: CGImageSource, maxPixelSize: Int, quality: CGFloat) -> Data? {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceShouldCacheImmediately: true,
@@ -139,7 +166,7 @@ enum MediaService {
             return nil
         }
         let uiImage = UIImage(cgImage: cgImage)
-        return uiImage.jpegData(compressionQuality: 0.75)
+        return uiImage.jpegData(compressionQuality: quality)
     }
 
     static func writeCameraImage(_ image: UIImage) throws -> PickedMediaFile {

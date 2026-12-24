@@ -1,22 +1,26 @@
 import CryptoKit
 import Foundation
 
-final class LocalStore {
+final class LocalStore: @unchecked Sendable {
     static let shared = LocalStore()
 
     private let fm = FileManager.default
     let baseDirectory: URL
     let pendingDirectory: URL
     let thumbnailsDirectory: URL
+    let displayDirectory: URL
     private let configURL: URL
     private let jobsURL: URL
 
     private init() {
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first ?? appSupport
+
         baseDirectory = appSupport.appendingPathComponent("MayPhotoBackup", isDirectory: true)
         pendingDirectory = baseDirectory.appendingPathComponent("pending", isDirectory: true)
         thumbnailsDirectory = baseDirectory.appendingPathComponent("thumbs", isDirectory: true)
+        displayDirectory = caches.appendingPathComponent("MayDisplayCache", isDirectory: true)
         configURL = baseDirectory.appendingPathComponent("config.json")
         jobsURL = baseDirectory.appendingPathComponent("jobs.json")
 
@@ -24,7 +28,7 @@ final class LocalStore {
     }
 
     private func createDirectories() {
-        for dir in [baseDirectory, pendingDirectory, thumbnailsDirectory] {
+        for dir in [baseDirectory, pendingDirectory, thumbnailsDirectory, displayDirectory] {
             if !fm.fileExists(atPath: dir.path) {
                 try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
             }
@@ -80,6 +84,10 @@ final class LocalStore {
         thumbnailsDirectory.appendingPathComponent("\(fileKey(for: jobId)).jpg")
     }
 
+    func displayImageURL(for jobId: String) -> URL {
+        displayDirectory.appendingPathComponent("\(fileKey(for: jobId)).jpg")
+    }
+
     func hasPendingFile(for jobId: String) -> Bool {
         fm.fileExists(atPath: pendingFileURL(for: jobId).path)
     }
@@ -101,8 +109,7 @@ final class LocalStore {
     }
 
     func saveThumbnailData(_ data: Data, for jobId: String) {
-        let url = thumbnailURL(for: jobId)
-        try? data.write(to: url, options: .atomic)
+        try? data.write(to: thumbnailURL(for: jobId), options: .atomic)
     }
 
     func loadThumbnailData(for jobId: String) -> Data? {
@@ -118,6 +125,53 @@ final class LocalStore {
         }
     }
 
+    func saveDisplayData(_ data: Data, for jobId: String) {
+        let url = displayImageURL(for: jobId)
+        try? data.write(to: url, options: .atomic)
+        trimDisplayCacheIfNeeded(maxBytes: 250 * 1024 * 1024)
+    }
+
+    func loadDisplayData(for jobId: String) -> Data? {
+        let url = displayImageURL(for: jobId)
+        guard fm.fileExists(atPath: url.path) else { return nil }
+        try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
+        return try? Data(contentsOf: url)
+    }
+
+    func deleteDisplayImage(for jobId: String) {
+        let url = displayImageURL(for: jobId)
+        if fm.fileExists(atPath: url.path) {
+            try? fm.removeItem(at: url)
+        }
+    }
+
+    func trimDisplayCacheIfNeeded(maxBytes: Int64) {
+        guard let urls = try? fm.contentsOfDirectory(
+            at: displayDirectory,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+
+        var entries: [(url: URL, size: Int64, date: Date)] = []
+        var total: Int64 = 0
+        for url in urls {
+            let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let size = Int64(values?.fileSize ?? 0)
+            let date = values?.contentModificationDate ?? .distantPast
+            entries.append((url, size, date))
+            total += size
+        }
+
+        guard total > maxBytes else { return }
+        let sorted = entries.sorted { $0.date < $1.date }
+        let target = (maxBytes * 8) / 10
+        for entry in sorted {
+            guard total > target else { break }
+            try? fm.removeItem(at: entry.url)
+            total -= entry.size
+        }
+    }
+
     func makeTemporaryCopyForSharing(job: PhotoJob) -> URL? {
         let source = pendingFileURL(for: job.id)
         guard fm.fileExists(atPath: source.path) else { return nil }
@@ -127,6 +181,19 @@ final class LocalStore {
         let dest = tempDir.appendingPathComponent(safeName)
         do {
             try fm.copyItem(at: source, to: dest)
+            return dest
+        } catch {
+            return nil
+        }
+    }
+
+    func writeTemporaryFileForSharing(data: Data, name: String) -> URL? {
+        let safeName = name.isEmpty ? "IMG.jpg" : name
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("MayShare-\(UUID().uuidString)", isDirectory: true)
+        try? fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let dest = tempDir.appendingPathComponent(safeName)
+        do {
+            try data.write(to: dest, options: .atomic)
             return dest
         } catch {
             return nil

@@ -10,7 +10,7 @@ enum AppTab: String, CaseIterable, Hashable {
         switch self {
         case .home: return "Thư viện"
         case .albums: return "Album"
-        case .queue: return "Hàng đợi"
+        case .queue: return "Tải lên"
         case .drive: return "Drive"
         }
     }
@@ -18,9 +18,9 @@ enum AppTab: String, CaseIterable, Hashable {
     var systemImage: String {
         switch self {
         case .home: return "photo.on.rectangle.angled"
-        case .albums: return "folder"
-        case .queue: return "checklist"
-        case .drive: return "externaldrive.badge.icloud"
+        case .albums: return "rectangle.stack"
+        case .queue: return "arrow.up.circle"
+        case .drive: return "icloud"
         }
     }
 }

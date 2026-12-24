@@ -12,79 +12,57 @@ struct AlbumsView: View {
     var body: some View {
         NavigationStack(path: $navigationPath) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    if !store.statusBannerText.isEmpty {
-                        statusPill
-                    }
-
-                    HStack(alignment: .firstTextBaseline) {
-                        Text("Album")
-                            .font(.system(size: 30, weight: .bold))
-                            .foregroundColor(MayTheme.navy)
-                        Spacer()
+                LazyVGrid(columns: albumColumns, spacing: 20) {
+                    ForEach(store.config.albums, id: \.self) { albumName in
+                        let items = store.jobs(in: albumName)
                         Button {
-                            showCreateAlbum = true
+                            store.selectAlbum(albumName)
+                            navigationPath.append(albumName)
                         } label: {
-                            Label("Tạo album", systemImage: "plus")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundColor(MayTheme.blue)
-                        }
-                    }
-
-                    LazyVGrid(columns: albumColumns, spacing: 18) {
-                        ForEach(store.config.albums, id: \.self) { albumName in
-                            let items = store.jobs(in: albumName)
-                            Button {
-                                store.selectAlbum(albumName)
-                                navigationPath.append(albumName)
-                            } label: {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    if let coverJob = items.first {
-                                        PhotoThumbnailView(job: coverJob, cornerRadius: 16, showStatusMark: false)
-                                    } else {
-                                        Color.clear
-                                            .aspectRatio(1, contentMode: .fit)
-                                            .background(MayTheme.tileBg)
-                                            .overlay {
-                                                Image(systemName: "photo")
-                                                    .font(.system(size: 28))
-                                                    .foregroundColor(MayTheme.gray.opacity(0.6))
-                                            }
-                                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                                    }
-
-                                    Text(albumName)
-                                        .font(.body.weight(.semibold))
-                                        .foregroundColor(MayTheme.navy)
-                                        .lineLimit(1)
-
-                                    Text("\(items.count) ảnh")
-                                        .font(.footnote)
-                                        .foregroundColor(MayTheme.gray)
+                            VStack(alignment: .leading, spacing: 5) {
+                                if let coverJob = items.first {
+                                    PhotoThumbnailView(job: coverJob, cornerRadius: 12, showStatusMark: false)
+                                } else {
+                                    Color.clear
+                                        .aspectRatio(1, contentMode: .fit)
+                                        .background(MayTheme.tileBg)
+                                        .overlay {
+                                            Image(systemName: "photo")
+                                                .font(.system(size: 26, weight: .light))
+                                                .foregroundColor(.secondary)
+                                        }
+                                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 }
+
+                                Text(albumName)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundColor(.primary)
+                                    .lineLimit(1)
+                                    .padding(.top, 2)
+
+                                Text("\(items.count)")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
                             }
-                            .buttonStyle(.plain)
                         }
+                        .buttonStyle(.plain)
                     }
-                    .padding(.bottom, 24)
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
+                .padding(.bottom, 24)
             }
             .background(Color(.systemBackground))
-            .navigationBarTitleDisplayMode(.inline)
+            .navigationTitle("Album")
+            .navigationBarTitleDisplayMode(.large)
             .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "cloud.fill")
-                            .foregroundColor(MayTheme.blue)
-                        Text("Mây")
-                            .font(.title3.weight(.bold))
-                            .foregroundColor(MayTheme.navy)
-                    }
-                }
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    DriveStatusChip()
+                    Button {
+                        showCreateAlbum = true
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 17, weight: .semibold))
+                    }
                 }
             }
             .navigationDestination(for: String.self) { albumName in
@@ -96,23 +74,6 @@ struct AlbumsView: View {
                 }
             }
         }
-    }
-
-    private var statusPill: some View {
-        let saved = store.uploadedJobs.count
-        return Button {
-            store.selectedTab = .queue
-        } label: {
-            Text("\(store.statusBannerText) · \(saved)/\(store.jobs.count) đã lưu")
-                .font(.footnote.weight(.semibold))
-                .foregroundColor(MayTheme.blue)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 10)
-                .padding(.horizontal, 14)
-                .background(MayTheme.softBlue)
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        }
-        .buttonStyle(.plain)
     }
 }
 
@@ -129,7 +90,7 @@ struct AlbumDetailView: View {
     @State private var showCamera = false
     @State private var lightbox: LightboxSelection?
 
-    private let gridColumns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 3)
+    private let gridColumns = Array(repeating: GridItem(.flexible(), spacing: 1.5), count: 3)
 
     private var items: [PhotoJob] {
         store.jobs(in: albumName)
@@ -148,70 +109,23 @@ struct AlbumDetailView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(albumName)
-                        .font(.system(size: 28, weight: .bold))
-                        .foregroundColor(MayTheme.navy)
-                    Spacer()
-                    Text("\(items.count) ảnh")
-                        .font(.subheadline)
-                        .foregroundColor(MayTheme.gray)
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-
-                HStack(spacing: 10) {
-                    Button {
+        Group {
+            if items.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "photo")
+                        .font(.system(size: 40, weight: .light))
+                        .foregroundColor(.secondary)
+                    Text("Album trống")
+                        .font(.headline)
+                    Button("Thêm ảnh") {
                         showPhotoPicker = true
-                    } label: {
-                        Label("Thêm ảnh", systemImage: "plus")
-                            .font(.body.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 48)
-                            .background(MayTheme.secondaryFill)
-                            .foregroundColor(MayTheme.blue)
-                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
-
-                    Button {
-                        if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                            showCamera = true
-                        } else {
-                            store.notify("Thiết bị này không hỗ trợ chụp ảnh.")
-                        }
-                    } label: {
-                        Label("Chụp ảnh", systemImage: "camera")
-                            .font(.body.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 48)
-                            .background(MayTheme.blue)
-                            .foregroundColor(.white)
-                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    }
+                    .buttonStyle(.borderedProminent)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 14)
-
-                if items.isEmpty {
-                    VStack(spacing: 10) {
-                        Image(systemName: "photo.on.rectangle")
-                            .font(.system(size: 46, weight: .light))
-                            .foregroundColor(MayTheme.blue.opacity(0.6))
-                        Text("Chưa có ảnh")
-                            .font(.title3.weight(.bold))
-                            .foregroundColor(MayTheme.navy)
-                        Text("Thêm ảnh từ thư viện hoặc chụp ảnh mới vào album này.")
-                            .font(.subheadline)
-                            .foregroundColor(MayTheme.gray)
-                            .multilineTextAlignment(.center)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 52)
-                    .padding(.horizontal, 24)
-                } else {
-                    LazyVGrid(columns: gridColumns, spacing: 2) {
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVGrid(columns: gridColumns, spacing: 1.5) {
                         ForEach(items) { job in
                             Button {
                                 lightbox = LightboxSelection(items: items, initialJobId: job.id)
@@ -221,30 +135,49 @@ struct AlbumDetailView: View {
                             .buttonStyle(.plain)
                         }
                     }
-                }
-
-                if !driveFolderLinks.isEmpty {
-                    VStack(spacing: 10) {
-                        ForEach(driveFolderLinks) { link in
-                            if let url = MayConstants.driveFolderURL(id: link.id) {
-                                Link(destination: url) {
-                                    Label("Mở trên \(link.label)", systemImage: "arrow.up.right.square")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundColor(MayTheme.blue)
-                                        .frame(maxWidth: .infinity)
-                                        .frame(height: 44)
-                                }
-                            }
-                        }
-                    }
-                    .padding(.top, 14)
-                    .padding(.horizontal, 16)
+                    .padding(.bottom, 24)
                 }
             }
-            .padding(.bottom, 24)
         }
         .background(Color(.systemBackground))
+        .navigationTitle(albumName)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if !driveFolderLinks.isEmpty {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Menu {
+                        ForEach(driveFolderLinks) { link in
+                            if let url = MayConstants.driveFolderURL(id: link.id) {
+                                Link(link.label, destination: url)
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up.right.square")
+                    }
+                }
+            }
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Menu {
+                    Button {
+                        showPhotoPicker = true
+                    } label: {
+                        Label("Chọn từ thư viện", systemImage: "photo.on.rectangle")
+                    }
+                    Button {
+                        if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                            showCamera = true
+                        } else {
+                            store.notify("Thiết bị không hỗ trợ máy ảnh.")
+                        }
+                    } label: {
+                        Label("Chụp ảnh", systemImage: "camera")
+                    }
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 17, weight: .semibold))
+                }
+            }
+        }
         .onAppear {
             store.selectAlbum(albumName)
         }

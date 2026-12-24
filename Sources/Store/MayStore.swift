@@ -32,6 +32,11 @@ final class MayStore: ObservableObject {
     private let thumbCache = NSCache<NSString, UIImage>()
     private var loadingThumbs: [String: Task<UIImage?, Never>] = [:]
 
+    // Decoded Retina full-screen image cache (instant 0ms swipe!) + deduplication.
+    private let displayImageCache = NSCache<NSString, UIImage>()
+    private var loadingDisplay: [String: Task<UIImage, Error>] = [:]
+    private var prefetchTask: Task<Void, Never>?
+
     // Recent full-resolution originals in RAM (max 8 photos / 48 MB), never saved to disk after upload.
     private var recentOriginals: [String: Data] = [:]
     private var recentOrder: [String] = []
@@ -48,7 +53,8 @@ final class MayStore: ObservableObject {
         }
         self.config = loadedConfig
         self.jobs = LocalStore.shared.loadJobs()
-        self.thumbCache.countLimit = 220
+        self.thumbCache.countLimit = 260
+        self.displayImageCache.countLimit = 24
 
         startNetworkMonitoring()
         Task {
@@ -342,6 +348,7 @@ final class MayStore: ObservableObject {
         let removed = jobs.filter { $0.isUploaded && $0.route == accountId }
         for item in removed {
             store.deleteThumbnail(for: item.id)
+            store.deleteDisplayImage(for: item.id)
             forgetCachedMedia(jobId: item.id)
         }
         jobs.removeAll { $0.isUploaded && $0.route == accountId }
@@ -442,12 +449,14 @@ final class MayStore: ObservableObject {
                     let result = try await Task.detached(priority: .userInitiated) {
                         let (hash, size) = try MediaService.hashAndSize(of: picked.tempURL)
                         let thumbData = MediaService.makeThumbnailData(from: picked.tempURL)
-                        return (hash, size, thumbData)
+                        let displayData = MediaService.makeDisplayData(from: picked.tempURL)
+                        return (hash, size, thumbData, displayData)
                     }.value
 
                     let hash = result.0
                     let size = result.1
                     let thumbData = result.2
+                    let displayData = result.3
 
                     guard size > 0 else {
                         try? FileManager.default.removeItem(at: picked.tempURL)
@@ -476,6 +485,9 @@ final class MayStore: ObservableObject {
                         if let img = UIImage(data: thumbData) {
                             thumbCache.setObject(img, forKey: jobId as NSString)
                         }
+                    }
+                    if let displayData {
+                        store.saveDisplayData(displayData, for: jobId)
                     }
 
                     let newJob = PhotoJob(
@@ -543,6 +555,7 @@ final class MayStore: ObservableObject {
         guard activeUploadJobId != job.id, !job.isUploaded else { return }
         store.deletePendingFile(for: job.id)
         store.deleteThumbnail(for: job.id)
+        store.deleteDisplayImage(for: job.id)
         forgetCachedMedia(jobId: job.id)
         jobs.removeAll { $0.id == job.id }
         persistJobs()
@@ -789,10 +802,126 @@ final class MayStore: ObservableObject {
         }
     }
 
-    // MARK: - Thumbnails & Originals
+    // MARK: - Thumbnails, Instant Retina Display Cache & Prefetch
 
     func cachedThumbnail(for jobId: String) -> UIImage? {
         thumbCache.object(forKey: jobId as NSString)
+    }
+
+    func cachedDisplayImage(for jobId: String) -> UIImage? {
+        displayImageCache.object(forKey: jobId as NSString)
+    }
+
+    /// Preloads decoded full-screen Retina images for adjacent photos (i±1, i±2) so swiping is instantaneous.
+    func prefetchLightbox(items: [PhotoJob], around index: Int) {
+        prefetchTask?.cancel()
+        let offsets = [0, 1, -1, 2, -2]
+        var targets: [PhotoJob] = []
+        for offset in offsets {
+            let idx = index + offset
+            if idx >= 0 && idx < items.count {
+                targets.append(items[idx])
+            }
+        }
+        prefetchTask = Task { [weak self] in
+            guard let self else { return }
+            for job in targets {
+                if Task.isCancelled { return }
+                if self.displayImageCache.object(forKey: job.id as NSString) != nil { continue }
+                _ = try? await self.loadDisplayImage(for: job)
+            }
+        }
+    }
+
+    func loadDisplayImage(for job: PhotoJob) async throws -> UIImage {
+        if let cached = displayImageCache.object(forKey: job.id as NSString) {
+            return cached
+        }
+        if let existing = loadingDisplay[job.id] {
+            return try await existing.value
+        }
+
+        let jobId = job.id
+        let isUploaded = job.isUploaded
+        let storeRef = self.store
+
+        let task = Task<UIImage, Error> { [weak self] in
+            guard let self else { throw MayError(.drive) }
+
+            // 1. Pending photo on local flash: decode crisp 2048px Retina directly off main thread.
+            if !isUploaded {
+                let pendingURL = storeRef.pendingFileURL(for: jobId)
+                if FileManager.default.fileExists(atPath: pendingURL.path) {
+                    let decoded: (UIImage?, Data?) = await Task.detached(priority: .userInitiated) {
+                        let img = MediaService.decodeForDisplay(fileURL: pendingURL, maxPixelSize: 2048)
+                        let disp = storeRef.loadDisplayData(for: jobId) == nil
+                            ? MediaService.makeDisplayData(from: pendingURL)
+                            : nil
+                        return (img, disp)
+                    }.value
+                    if let disp = decoded.1 {
+                        storeRef.saveDisplayData(disp, for: jobId)
+                    }
+                    if let img = decoded.0 {
+                        self.displayImageCache.setObject(img, forKey: jobId as NSString)
+                        return img
+                    }
+                }
+            }
+
+            // 2. Cached 1600px Retina display copy on flash (~3-5ms load, razor sharp on iPhone!).
+            let diskImage: UIImage? = await Task.detached(priority: .userInitiated) {
+                guard let data = storeRef.loadDisplayData(for: jobId) else { return nil }
+                return MediaService.decodeForDisplay(data: data)
+            }.value
+            if let diskImage {
+                self.displayImageCache.setObject(diskImage, forKey: jobId as NSString)
+                return diskImage
+            }
+
+            // 3. Download full original from Drive, persist 1600px Retina copy + thumb for instant future opens.
+            let originalData = try await self.fetchOriginalData(for: job, cacheForViewing: true)
+            let decoded: (UIImage?, Data?, Data?) = await Task.detached(priority: .userInitiated) {
+                let img = MediaService.decodeForDisplay(data: originalData)
+                let disp = MediaService.makeDisplayData(from: originalData)
+                let thumb = storeRef.loadThumbnailData(for: jobId) == nil
+                    ? MediaService.makeThumbnailData(from: originalData)
+                    : nil
+                return (img, disp, thumb)
+            }.value
+
+            if let disp = decoded.1 {
+                storeRef.saveDisplayData(disp, for: jobId)
+            }
+            if let thumb = decoded.2 {
+                storeRef.saveThumbnailData(thumb, for: jobId)
+                if let thumbImg = UIImage(data: thumb) {
+                    self.thumbCache.setObject(thumbImg, forKey: jobId as NSString)
+                }
+            }
+            guard let img = decoded.0 else {
+                throw MayError(.file, "Không thể hiển thị định dạng ảnh này.")
+            }
+            self.displayImageCache.setObject(img, forKey: jobId as NSString)
+            return img
+        }
+
+        loadingDisplay[jobId] = task
+        defer { loadingDisplay.removeValue(forKey: jobId) }
+        return try await task.value
+    }
+
+    func prepareShareURL(for job: PhotoJob) async -> URL? {
+        if !job.isUploaded {
+            return store.makeTemporaryCopyForSharing(job: job)
+        }
+        if let data = try? await fetchOriginalData(for: job, cacheForViewing: true) {
+            return store.writeTemporaryFileForSharing(data: data, name: job.name)
+        }
+        if let disp = store.loadDisplayData(for: job.id) {
+            return store.writeTemporaryFileForSharing(data: disp, name: job.name)
+        }
+        return nil
     }
 
     func loadThumbnail(for job: PhotoJob) async -> UIImage? {
@@ -824,17 +953,22 @@ final class MayStore: ObservableObject {
                 return nil
             }
 
-            // Uploaded photo without a local thumbnail yet: fetch original from Drive and shrink.
+            // Uploaded photo without a local thumbnail yet: fetch original from Drive, save BOTH thumb & Retina display copy.
             guard let data = try? await self.fetchOriginalData(for: job, cacheForViewing: false) else {
                 return nil
             }
-            let thumbData = await Task.detached(priority: .utility) {
-                MediaService.makeThumbnailData(from: data)
+            let generated: (Data?, Data?) = await Task.detached(priority: .utility) {
+                let thumb = MediaService.makeThumbnailData(from: data)
+                let disp = MediaService.makeDisplayData(from: data)
+                return (thumb, disp)
             }.value
-            guard let thumbData, let img = UIImage(data: thumbData) else { return nil }
+            guard let thumbData = generated.0, let img = UIImage(data: thumbData) else { return nil }
 
             if self.jobs.contains(where: { $0.id == job.id }) && self.account(id: job.route) != nil {
                 self.store.saveThumbnailData(thumbData, for: job.id)
+                if let disp = generated.1 {
+                    self.store.saveDisplayData(disp, for: job.id)
+                }
             }
             self.thumbCache.setObject(img, forKey: job.id as NSString)
             return img
@@ -911,6 +1045,7 @@ final class MayStore: ObservableObject {
 
     private func forgetCachedMedia(jobId: String) {
         thumbCache.removeObject(forKey: jobId as NSString)
+        displayImageCache.removeObject(forKey: jobId as NSString)
         if let removed = recentOriginals.removeValue(forKey: jobId) {
             recentBytes -= removed.count
         }

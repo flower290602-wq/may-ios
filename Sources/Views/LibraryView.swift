@@ -6,32 +6,48 @@ struct LibraryView: View {
 
     @State private var showPhotoPicker = false
     @State private var showCamera = false
-    @State private var showChooseAlbum = false
     @State private var showCreateAlbum = false
     @State private var lightbox: LightboxSelection?
 
-    private let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 3)
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 1.5), count: 3)
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    headerSummary
-                    albumToolbar
-                    actionButtons
-                    photoGrid
+            ZStack(alignment: .bottom) {
+                Group {
+                    if store.jobs.isEmpty {
+                        emptyState
+                    } else {
+                        ScrollView {
+                            LazyVGrid(columns: columns, spacing: 1.5) {
+                                ForEach(store.jobs) { job in
+                                    Button {
+                                        lightbox = LightboxSelection(items: store.jobs, initialJobId: job.id)
+                                    } label: {
+                                        PhotoThumbnailView(job: job)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.bottom, 20)
+                        }
+                    }
+                }
+                .background(Color(.systemBackground))
+
+                if !store.importingStatus.isEmpty || store.activeUploadJobId != nil {
+                    activePill
+                        .padding(.bottom, 12)
                 }
             }
-            .background(Color(.systemBackground))
-            .navigationBarTitleDisplayMode(.inline)
+            .navigationTitle("Thư viện")
+            .navigationBarTitleDisplayMode(.large)
             .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Text("Thư viện")
-                        .font(.system(size: 28, weight: .bold))
-                        .foregroundColor(MayTheme.navy)
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    albumMenu
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    DriveStatusChip()
+                    addMenu
                 }
             }
             .sheet(isPresented: $showPhotoPicker) {
@@ -50,11 +66,6 @@ struct LibraryView: View {
                 )
                 .ignoresSafeArea()
             }
-            .sheet(isPresented: $showChooseAlbum) {
-                ChooseAlbumSheet {
-                    showCreateAlbum = true
-                }
-            }
             .sheet(isPresented: $showCreateAlbum) {
                 CreateAlbumSheet()
             }
@@ -64,122 +75,95 @@ struct LibraryView: View {
         }
     }
 
-    private var headerSummary: some View {
-        let status = store.statusBannerText
-        return Button {
-            store.selectedTab = .queue
-        } label: {
-            Text("\(store.jobs.count) ảnh" + (status.isEmpty ? "" : " · \(status)"))
-                .font(.subheadline.weight(.medium))
-                .foregroundColor(MayTheme.gray)
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 10)
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var albumToolbar: some View {
-        HStack {
-            Button {
-                showChooseAlbum = true
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "folder")
-                        .font(.system(size: 15, weight: .semibold))
-                    Text(store.config.album)
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 12, weight: .bold))
+    private var albumMenu: some View {
+        Menu {
+            ForEach(store.config.albums, id: \.self) { name in
+                Button {
+                    store.selectAlbum(name)
+                } label: {
+                    if name == store.config.album {
+                        Label(name, systemImage: "checkmark")
+                    } else {
+                        Text(name)
+                    }
                 }
-                .foregroundColor(MayTheme.navy)
-                .padding(.horizontal, 12)
-                .frame(height: 36)
-                .background(MayTheme.pillBg)
-                .clipShape(Capsule())
             }
-            .buttonStyle(.plain)
-
-            Spacer()
-
+            Divider()
             Button {
                 showCreateAlbum = true
             } label: {
-                Label("Album", systemImage: "plus")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundColor(MayTheme.blue)
+                Label("Album mới", systemImage: "folder.badge.plus")
             }
+        } label: {
+            HStack(spacing: 4) {
+                Text(store.config.album)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+            }
+            .foregroundColor(.primary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Color(.secondarySystemFill), in: Capsule())
         }
-        .padding(.horizontal, 16)
     }
 
-    private var actionButtons: some View {
-        HStack(spacing: 10) {
+    private var addMenu: some View {
+        Menu {
             Button {
                 showPhotoPicker = true
             } label: {
-                Label("Thêm ảnh", systemImage: "plus")
-                    .font(.body.weight(.semibold))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 48)
-                    .background(MayTheme.secondaryFill)
-                    .foregroundColor(MayTheme.blue)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                Label("Chọn từ thư viện", systemImage: "photo.on.rectangle")
             }
 
             Button {
                 if UIImagePickerController.isSourceTypeAvailable(.camera) {
                     showCamera = true
                 } else {
-                    store.notify("Thiết bị này không hỗ trợ chụp ảnh.")
+                    store.notify("Thiết bị không hỗ trợ máy ảnh.")
                 }
             } label: {
                 Label("Chụp ảnh", systemImage: "camera")
-                    .font(.body.weight(.semibold))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 48)
-                    .background(MayTheme.blue)
-                    .foregroundColor(.white)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 17, weight: .semibold))
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 12)
-        .padding(.bottom, 16)
     }
 
-    @ViewBuilder
-    private var photoGrid: some View {
-        if store.jobs.isEmpty {
-            VStack(spacing: 10) {
-                Image(systemName: "icloud.and.arrow.up")
-                    .font(.system(size: 56, weight: .light))
-                    .foregroundColor(MayTheme.blue.opacity(0.65))
-                    .padding(.bottom, 4)
-                Text("Chưa có ảnh")
-                    .font(.title3.weight(.bold))
-                    .foregroundColor(MayTheme.navy)
-                Text("Thêm ảnh từ thư viện hoặc chụp ảnh mới.")
-                    .font(.subheadline)
-                    .foregroundColor(MayTheme.gray)
-                    .multilineTextAlignment(.center)
+    private var activePill: some View {
+        Button {
+            store.selectedTab = .queue
+        } label: {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(store.importingStatus.isEmpty ? "Đang tải lên · còn \(store.pendingJobs.count)" : store.importingStatus)
+                    .font(.caption.weight(.medium))
+                    .foregroundColor(.primary)
             }
-            .frame(maxWidth: .infinity)
-            .padding(.top, 64)
-            .padding(.horizontal, 24)
-        } else {
-            LazyVGrid(columns: columns, spacing: 2) {
-                ForEach(store.jobs) { job in
-                    Button {
-                        lightbox = LightboxSelection(items: store.jobs, initialJobId: job.id)
-                    } label: {
-                        PhotoThumbnailView(job: job)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.bottom, 24)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(.ultraThinMaterial, in: Capsule())
+            .shadow(color: Color.black.opacity(0.1), radius: 8, y: 2)
         }
+        .buttonStyle(.plain)
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "photo.on.rectangle.angled")
+                .font(.system(size: 46, weight: .light))
+                .foregroundColor(.secondary)
+            Text("Chưa có ảnh")
+                .font(.headline)
+            Button("Thêm ảnh") {
+                showPhotoPicker = true
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.regular)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

@@ -12,7 +12,7 @@ struct MayApp: App {
         WindowGroup {
             RootTabView()
                 .environmentObject(store)
-                .tint(MayTheme.blue)
+                .tint(MayTheme.accent)
                 .onChange(of: scenePhase) { newPhase in
                     if newPhase == .active {
                         Task {

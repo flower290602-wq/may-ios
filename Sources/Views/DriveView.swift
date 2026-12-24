@@ -5,226 +5,183 @@ struct DriveView: View {
 
     @State private var managingAccount: DriveAccount?
 
+    private var autoSwitchBinding: Binding<Bool> {
+        Binding(
+            get: { store.config.target == "auto" },
+            set: { isOn in
+                if isOn {
+                    store.setUploadTarget("auto")
+                } else if let first = store.config.drives.first {
+                    store.setUploadTarget(first.id)
+                }
+            }
+        )
+    }
+
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    if !store.statusBannerText.isEmpty {
-                        statusPill
-                    }
-
-                    Text("Google Drive")
-                        .font(.system(size: 30, weight: .bold))
-                        .foregroundColor(MayTheme.navy)
-
-                    Text(store.config.drives.isEmpty
-                         ? "Chọn tài khoản Google để lưu ảnh vào thư mục “Mây - Ảnh iPhone”."
-                         : "Chọn tài khoản lưu ảnh mới hoặc tự chuyển giữa các tài khoản đã đăng nhập.")
-                        .font(.subheadline)
-                        .foregroundColor(MayTheme.gray)
-
-                    if !store.config.drives.isEmpty {
-                        drivesCard
-
+            List {
+                Section("Tài khoản") {
+                    ForEach(store.config.drives) { acc in
                         Button {
-                            Task { await store.refreshAllDrives() }
+                            managingAccount = acc
                         } label: {
-                            HStack(spacing: 8) {
-                                if store.isRefreshingDrives {
-                                    ProgressView().tint(MayTheme.blue)
-                                }
-                                Text("Cập nhật ảnh và dung lượng")
-                                    .font(.subheadline.weight(.semibold))
-                            }
-                            .foregroundColor(MayTheme.blue)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 44)
+                            accountRow(acc)
                         }
-                        .disabled(store.isRefreshingDrives)
+                        .buttonStyle(.plain)
                     }
 
                     Button {
                         store.signIn()
                     } label: {
-                        Text(store.config.drives.isEmpty ? "Đăng nhập Google" : "Thêm tài khoản Google")
-                            .font(.body.weight(.semibold))
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 48)
-                            .background(MayTheme.blue)
-                            .foregroundColor(.white)
-                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        Label(
+                            store.config.drives.isEmpty ? "Đăng nhập Google" : "Thêm tài khoản",
+                            systemImage: "plus.circle.fill"
+                        )
                     }
+                }
 
-                    Text("Ảnh đang chờ sẽ được gửi khi đăng nhập, trừ khi đã tạm dừng. Phiên đăng nhập được lưu bảo mật trong iOS Keychain trên iPhone này.")
-                        .font(.footnote)
-                        .foregroundColor(MayTheme.gray)
+                if !store.config.drives.isEmpty {
+                    Section("Đích lưu") {
+                        Toggle("Tự chuyển khi đầy", isOn: autoSwitchBinding)
 
-                    settingsCard
+                        if store.config.target != "auto" {
+                            ForEach(store.config.drives) { acc in
+                                Button {
+                                    store.setUploadTarget(acc.id)
+                                } label: {
+                                    HStack {
+                                        Text(acc.label)
+                                            .foregroundColor(.primary)
+                                            .lineLimit(1)
+                                        Spacer()
+                                        if store.config.target == acc.id {
+                                            Image(systemName: "checkmark")
+                                                .foregroundColor(MayTheme.accent)
+                                                .fontWeight(.semibold)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Section {
+                    if !store.config.drives.isEmpty {
+                        Button {
+                            Task { await store.refreshAllDrives() }
+                        } label: {
+                            HStack {
+                                Label("Đồng bộ Drive", systemImage: "arrow.triangle.2.circlepath")
+                                Spacer()
+                                if store.isRefreshingDrives {
+                                    ProgressView().controlSize(.small)
+                                }
+                            }
+                        }
+                        .disabled(store.isRefreshingDrives)
+                    }
 
                     NavigationLink {
-                        PrivacyInfoView()
+                        AdvancedSettingsView()
                     } label: {
-                        Text("Quyền riêng tư")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundColor(MayTheme.gray)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 44)
+                        Label("Cấu hình", systemImage: "gearshape")
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 28)
             }
-            .background(Color(.systemBackground))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "cloud.fill")
-                            .foregroundColor(MayTheme.blue)
-                        Text("Mây")
-                            .font(.title3.weight(.bold))
-                            .foregroundColor(MayTheme.navy)
-                    }
-                }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    DriveStatusChip()
-                }
-            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("Drive")
+            .navigationBarTitleDisplayMode(.large)
             .sheet(item: $managingAccount) { acc in
                 ManageDriveAccountSheet(account: acc)
             }
         }
     }
 
-    private var statusPill: some View {
-        let saved = store.uploadedJobs.count
-        return Button {
-            store.selectedTab = .queue
-        } label: {
-            Text("\(store.statusBannerText) · \(saved)/\(store.jobs.count) đã lưu")
-                .font(.footnote.weight(.semibold))
-                .foregroundColor(MayTheme.blue)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 10)
-                .padding(.horizontal, 14)
-                .background(MayTheme.softBlue)
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        }
-        .buttonStyle(.plain)
-    }
+    private func accountRow(_ acc: DriveAccount) -> some View {
+        let ready = store.isSignedIn(acc)
+        let ratio: Double = acc.total > 0 ? min(1, max(0, Double(acc.used) / Double(acc.total))) : 0
+        let barColor: Color = ratio > 0.92 ? MayTheme.danger : ratio > 0.8 ? MayTheme.warning : MayTheme.accent
 
-    private var drivesCard: some View {
-        VStack(spacing: 0) {
-            Button {
-                store.setUploadTarget("auto")
-            } label: {
-                HStack {
-                    Text("Tự chuyển khi đầy")
-                        .font(.body.weight(.semibold))
-                        .foregroundColor(MayTheme.navy)
-                    Spacer()
-                    if store.config.target == "auto" {
-                        Text("Đang chọn")
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(MayTheme.blue)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(MayTheme.softBlue)
-                            .clipShape(Capsule())
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 16)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Image(systemName: "icloud.fill")
+                    .font(.system(size: 18))
+                    .foregroundColor(ready ? MayTheme.accent : MayTheme.danger)
+                    .frame(width: 28)
 
-            ForEach(store.config.drives) { acc in
-                Divider()
-                let ready = store.isSignedIn(acc)
-                HStack(spacing: 10) {
-                    Button {
-                        store.setUploadTarget(acc.id)
-                    } label: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(acc.label + (store.config.target == acc.id ? " ✓" : ""))
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundColor(MayTheme.navy)
-                                .lineLimit(1)
-                            Text(quotaText(acc, ready: ready))
-                                .font(.caption)
-                                .foregroundColor(ready ? MayTheme.gray : MayTheme.error)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-
-                    if !ready {
-                        Button("Đăng nhập lại") {
-                            store.signIn(expected: acc)
-                        }
-                        .font(.footnote.weight(.semibold))
-                        .foregroundColor(MayTheme.blue)
-                    }
-
-                    Button("Quản lý") {
-                        managingAccount = acc
-                    }
-                    .font(.footnote.weight(.semibold))
-                    .foregroundColor(MayTheme.blue)
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 14)
-            }
-        }
-        .background(Color(.systemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(MayTheme.edge, lineWidth: 1)
-        )
-    }
-
-    private var settingsCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Google iOS Client ID")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(MayTheme.navy)
-                    Text(store.effectiveClientID.isEmpty ? "Chưa thiết lập" : store.effectiveClientID)
-                        .font(.caption)
-                        .foregroundColor(store.effectiveClientID.isEmpty ? MayTheme.error : MayTheme.gray)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(acc.label)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundColor(.primary)
                         .lineLimit(1)
-                        .truncationMode(.middle)
+                    Text(quotaSubtitle(acc, ready: ready))
+                        .font(.caption)
+                        .foregroundColor(ready ? .secondary : MayTheme.danger)
                 }
+
                 Spacer()
-                Button(store.effectiveClientID.isEmpty ? "Cài đặt" : "Đổi mã") {
-                    store.showClientIDSheet = true
+
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(Color(.tertiaryLabel))
+            }
+
+            if ready && acc.total > 0 {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(Color(.systemFill))
+                        Capsule()
+                            .fill(barColor)
+                            .frame(width: max(4, geo.size.width * ratio))
+                    }
                 }
-                .font(.footnote.weight(.semibold))
-                .foregroundColor(MayTheme.blue)
+                .frame(height: 4)
             }
         }
-        .padding(16)
-        .background(Color(.systemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(MayTheme.edge, lineWidth: 1)
-        )
-        .padding(.top, 6)
+        .padding(.vertical, 4)
     }
 
-    private func quotaText(_ acc: DriveAccount, ready: Bool) -> String {
+    private func quotaSubtitle(_ acc: DriveAccount, ready: Bool) -> String {
         if !ready { return "Cần đăng nhập lại" }
         if acc.offline { return "Không phản hồi" }
         if acc.total > 0 {
             return "Còn \(MayConstants.formatBytes(acc.remaining)) / \(MayConstants.formatBytes(acc.total))"
         }
         return "Đã dùng \(MayConstants.formatBytes(acc.used))"
+    }
+}
+
+private struct AdvancedSettingsView: View {
+    @EnvironmentObject private var store: MayStore
+
+    var body: some View {
+        List {
+            Section("Google OAuth") {
+                Button {
+                    store.showClientIDSheet = true
+                } label: {
+                    HStack {
+                        Text("iOS Client ID")
+                            .foregroundColor(.primary)
+                        Spacer()
+                        Text(store.effectiveClientID.isEmpty ? "Chưa có" : "Đã cài")
+                            .foregroundColor(store.effectiveClientID.isEmpty ? MayTheme.danger : .secondary)
+                    }
+                }
+            }
+
+            Section {
+                NavigationLink("Quyền riêng tư") {
+                    PrivacyInfoView()
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("Cấu hình")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -237,44 +194,44 @@ private struct ManageDriveAccountSheet: View {
 
     var body: some View {
         NavigationStack {
-            VStack(alignment: .leading, spacing: 16) {
-                Text("Thư mục gốc trên Drive là “\(MayConstants.rootDriveFolderName)”.")
-                    .font(.subheadline)
-                    .foregroundColor(MayTheme.gray)
-
-                if !store.canDisconnect(accountId: account.id) {
-                    Text("Vẫn còn ảnh đang chờ gửi tới tài khoản này. Gửi xong hoặc xóa khỏi hàng đợi trước khi ngắt kết nối.")
-                        .font(.footnote)
-                        .foregroundColor(MayTheme.error)
-                        .padding(12)
-                        .background(MayTheme.error.opacity(0.08))
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            List {
+                Section {
+                    LabeledContent("Tài khoản", value: account.label)
+                    LabeledContent("Thư mục", value: MayConstants.rootDriveFolderName)
+                    if account.total > 0 {
+                        LabeledContent("Còn trống", value: "\(MayConstants.formatBytes(account.remaining)) / \(MayConstants.formatBytes(account.total))")
+                    }
                 }
 
-                Button(role: .destructive) {
-                    showConfirmDisconnect = true
-                } label: {
-                    Text("Ngắt kết nối trên máy này")
-                        .font(.body.weight(.semibold))
-                        .foregroundColor(MayTheme.error)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 46)
-                        .background(MayTheme.error.opacity(0.08))
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                if !store.isSignedIn(account) {
+                    Section {
+                        Button("Đăng nhập lại") {
+                            dismiss()
+                            store.signIn(expected: account)
+                        }
+                    }
                 }
-                .disabled(!store.canDisconnect(accountId: account.id))
 
-                Spacer()
+                Section {
+                    Button("Ngắt kết nối", role: .destructive) {
+                        showConfirmDisconnect = true
+                    }
+                    .disabled(!store.canDisconnect(accountId: account.id))
+                } footer: {
+                    if !store.canDisconnect(accountId: account.id) {
+                        Text("Còn ảnh đang chờ gửi tới tài khoản này.")
+                    }
+                }
             }
-            .padding(20)
-            .navigationTitle(account.label)
+            .listStyle(.insetGrouped)
+            .navigationTitle("Tài khoản")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Đóng") { dismiss() }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Xong") { dismiss() }
                 }
             }
-            .alert("Ngắt kết nối tài khoản này?", isPresented: $showConfirmDisconnect) {
+            .alert("Ngắt kết nối?", isPresented: $showConfirmDisconnect) {
                 Button("Hủy", role: .cancel) {}
                 Button("Ngắt kết nối", role: .destructive) {
                     Task {
@@ -283,9 +240,9 @@ private struct ManageDriveAccountSheet: View {
                     }
                 }
             } message: {
-                Text("Ảnh đã lưu trên Google Drive vẫn được giữ nguyên.")
+                Text("Ảnh trên Google Drive vẫn được giữ nguyên.")
             }
         }
-        .presentationDetents([.height(260)])
+        .presentationDetents([.medium])
     }
 }

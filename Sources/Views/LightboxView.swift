@@ -1,12 +1,21 @@
 import SwiftUI
 import UIKit
 
+private struct LightboxSharePayload: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
 struct LightboxView: View {
     @EnvironmentObject private var store: MayStore
     @Environment(\.dismiss) private var dismiss
 
     let items: [PhotoJob]
     @State private var currentId: String
+    @State private var showChrome = true
+    @State private var showInfo = false
+    @State private var sharePayload: LightboxSharePayload?
+    @State private var isPreparingShare = false
 
     init(selection: LightboxSelection) {
         self.items = selection.items
@@ -23,224 +32,346 @@ struct LightboxView: View {
 
     var body: some View {
         ZStack {
-            Color(red: 6 / 255, green: 7 / 255, blue: 10 / 255)
+            (showChrome ? Color(.systemBackground) : Color.black)
                 .ignoresSafeArea()
+                .animation(.easeInOut(duration: 0.2), value: showChrome)
 
-            VStack(spacing: 0) {
-                topBar
-                TabView(selection: $currentId) {
-                    ForEach(items) { job in
-                        LightboxPhotoPage(job: job, onDismiss: { dismiss() })
-                            .tag(job.id)
-                    }
+            TabView(selection: $currentId) {
+                ForEach(items) { job in
+                    LightboxPhotoPage(
+                        job: job,
+                        onSingleTap: {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                showChrome.toggle()
+                            }
+                        },
+                        onDismiss: { dismiss() }
+                    )
+                    .tag(job.id)
                 }
-                .tabViewStyle(.page(indexDisplayMode: .never))
-                bottomBar
+            }
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            .ignoresSafeArea()
+
+            if showChrome {
+                VStack(spacing: 0) {
+                    topBar
+                    Spacer()
+                    bottomBar
+                }
+                .transition(.opacity)
             }
         }
-        .preferredColorScheme(.dark)
+        .statusBarHidden(!showChrome)
+        .onAppear {
+            store.prefetchLightbox(items: items, around: currentIndex)
+        }
+        .onChange(of: currentId) { _ in
+            store.prefetchLightbox(items: items, around: currentIndex)
+        }
+        .sheet(isPresented: $showInfo) {
+            if let job = currentJob {
+                PhotoInfoSheet(job: job)
+            }
+        }
+        .sheet(item: $sharePayload) { payload in
+            ActivityShareSheet(items: [payload.url]) {
+                try? FileManager.default.removeItem(at: payload.url.deletingLastPathComponent())
+                sharePayload = nil
+            }
+        }
     }
 
     private var topBar: some View {
         HStack {
-            Button("Xong") {
+            Button {
                 dismiss()
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundColor(.primary)
+                    .frame(width: 36, height: 36)
+                    .contentShape(Rectangle())
             }
-            .font(.body.weight(.semibold))
-            .foregroundColor(Color(red: 137 / 255, green: 196 / 255, blue: 1.0))
-            .frame(minWidth: 76, alignment: .leading)
-
-            Spacer()
-
-            Text("\(currentIndex + 1) / \(max(1, items.count))")
-                .font(.subheadline.weight(.medium))
-                .foregroundColor(.white)
 
             Spacer()
 
             if let job = currentJob {
-                if let url = job.driveFileURL {
-                    Link("Mở Drive", destination: url)
-                        .font(.body.weight(.semibold))
-                        .foregroundColor(Color(red: 137 / 255, green: 196 / 255, blue: 1.0))
-                        .frame(minWidth: 76, alignment: .trailing)
-                } else {
-                    Button("Hàng đợi") {
-                        dismiss()
-                        store.selectedTab = .queue
-                    }
-                    .font(.body.weight(.semibold))
-                    .foregroundColor(Color(red: 137 / 255, green: 196 / 255, blue: 1.0))
-                    .frame(minWidth: 76, alignment: .trailing)
+                VStack(spacing: 1) {
+                    Text(job.album)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                    Text(formattedDate(job.created))
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
                 }
+            }
+
+            Spacer()
+
+            statusIndicator
+                .frame(width: 36, height: 36)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial)
+    }
+
+    @ViewBuilder
+    private var statusIndicator: some View {
+        if let job = currentJob {
+            if job.isUploaded {
+                Image(systemName: "checkmark.icloud")
+                    .font(.system(size: 16))
+                    .foregroundColor(MayTheme.success)
+            } else if !job.error.isEmpty {
+                Button {
+                    dismiss()
+                    store.selectedTab = .queue
+                } label: {
+                    Image(systemName: "exclamationmark.icloud")
+                        .font(.system(size: 16))
+                        .foregroundColor(MayTheme.danger)
+                }
+            } else if store.activeUploadJobId == job.id {
+                ProgressView()
+                    .controlSize(.small)
             } else {
-                Spacer().frame(width: 76)
+                Image(systemName: "icloud.and.arrow.up")
+                    .font(.system(size: 16))
+                    .foregroundColor(.secondary)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
     }
 
     private var bottomBar: some View {
-        HStack {
-            Button {
-                step(-1)
-            } label: {
-                Image(systemName: "chevron.left")
-                    .font(.title2.weight(.semibold))
-                    .frame(width: 44, height: 44)
+        VStack(spacing: 10) {
+            if items.count > 1 {
+                filmstrip
             }
-            .foregroundColor(.white)
-            .disabled(currentIndex <= 0)
-            .opacity(currentIndex <= 0 ? 0.2 : 1)
 
-            Spacer()
+            HStack {
+                Button {
+                    guard let job = currentJob, !isPreparingShare else { return }
+                    isPreparingShare = true
+                    Task {
+                        if let url = await store.prepareShareURL(for: job) {
+                            sharePayload = LightboxSharePayload(url: url)
+                        } else {
+                            store.notify("Chưa tải được ảnh để chia sẻ.")
+                        }
+                        isPreparingShare = false
+                    }
+                } label: {
+                    if isPreparingShare {
+                        ProgressView().controlSize(.small)
+                            .frame(width: 44, height: 36)
+                    } else {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: 19))
+                            .frame(width: 44, height: 36)
+                    }
+                }
 
-            if let job = currentJob {
-                VStack(spacing: 3) {
-                    Text(job.album)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(.white)
-                        .lineLimit(1)
-                    Text(statusText(for: job))
-                        .font(.caption)
-                        .foregroundColor(Color.white.opacity(0.72))
-                        .lineLimit(1)
+                Spacer()
+
+                Button {
+                    showInfo = true
+                } label: {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 19))
+                        .frame(width: 44, height: 36)
+                }
+
+                Spacer()
+
+                if let job = currentJob, let url = job.driveFileURL {
+                    Link(destination: url) {
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.system(size: 19))
+                            .frame(width: 44, height: 36)
+                    }
+                } else {
+                    Button {
+                        dismiss()
+                        store.selectedTab = .queue
+                    } label: {
+                        Image(systemName: "arrow.up.circle")
+                            .font(.system(size: 19))
+                            .frame(width: 44, height: 36)
+                    }
                 }
             }
+            .foregroundColor(.primary)
+            .padding(.horizontal, 24)
+        }
+        .padding(.top, 8)
+        .padding(.bottom, 8)
+        .background(.ultraThinMaterial)
+    }
 
-            Spacer()
-
-            Button {
-                step(1)
-            } label: {
-                Image(systemName: "chevron.right")
-                    .font(.title2.weight(.semibold))
-                    .frame(width: 44, height: 44)
+    private var filmstrip: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 3) {
+                    ForEach(items) { item in
+                        let selected = item.id == currentId
+                        Button {
+                            currentId = item.id
+                        } label: {
+                            PhotoThumbnailView(job: item, cornerRadius: 3, showStatusMark: false)
+                                .frame(width: selected ? 34 : 26, height: 34)
+                                .opacity(selected ? 1.0 : 0.72)
+                                .padding(.horizontal, selected ? 4 : 0)
+                        }
+                        .buttonStyle(.plain)
+                        .id(item.id)
+                    }
+                }
+                .padding(.horizontal, 16)
             }
-            .foregroundColor(.white)
-            .disabled(currentIndex >= items.count - 1)
-            .opacity(currentIndex >= items.count - 1 ? 0.2 : 1)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-    }
-
-    private func step(_ delta: Int) {
-        let next = currentIndex + delta
-        guard next >= 0, next < items.count else { return }
-        withAnimation(.easeInOut(duration: 0.2)) {
-            currentId = items[next].id
+            .frame(height: 36)
+            .onChange(of: currentId) { newId in
+                withAnimation(.easeOut(duration: 0.2)) {
+                    proxy.scrollTo(newId, anchor: .center)
+                }
+            }
+            .onAppear {
+                proxy.scrollTo(currentId, anchor: .center)
+            }
         }
     }
 
-    private func statusText(for job: PhotoJob) -> String {
-        if job.isUploaded {
-            return "Đã lưu · \(job.label ?? "Google Drive")"
+    private func formattedDate(_ ms: TimeInterval) -> String {
+        guard ms > 0 else { return "" }
+        let date = Date(timeIntervalSince1970: ms / 1000)
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "vi_VN")
+        f.dateStyle = .medium
+        f.timeStyle = .short
+        return f.string(from: date)
+    }
+}
+
+private struct PhotoInfoSheet: View {
+    let job: PhotoJob
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                LabeledContent("Tệp", value: job.name)
+                LabeledContent("Dung lượng", value: MayConstants.formatBytes(job.size))
+                LabeledContent("Album", value: job.album)
+                if let label = job.label, job.isUploaded {
+                    LabeledContent("Google Drive", value: label)
+                } else {
+                    LabeledContent("Trạng thái", value: job.error.isEmpty ? "Đang chờ tải lên" : job.error)
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("Thông tin")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Xong") { dismiss() }
+                }
+            }
         }
-        if !job.error.isEmpty {
-            return "Chưa tải lên"
-        }
-        if store.activeUploadJobId == job.id {
-            return "Đang gửi…"
-        }
-        return "Đang chờ"
+        .presentationDetents([.height(300)])
     }
 }
 
 private struct LightboxPhotoPage: View {
     @EnvironmentObject private var store: MayStore
     let job: PhotoJob
+    let onSingleTap: () -> Void
     let onDismiss: () -> Void
 
     @State private var displayImage: UIImage?
-    @State private var hintText: String? = "Đang mở ảnh…"
+    @State private var isLoading = false
     @State private var needsAuth = false
+    @State private var loadError = false
 
     var body: some View {
         ZStack {
             if let displayImage {
-                ZoomableImageView(image: displayImage)
-                    .ignoresSafeArea(edges: .horizontal)
-            } else {
+                ZoomableImageView(image: displayImage, onSingleTap: onSingleTap)
+                    .ignoresSafeArea()
+            } else if isLoading {
                 ProgressView()
-                    .tint(.white)
             }
 
             if needsAuth {
-                VStack {
-                    Spacer()
-                    Button {
-                        let acc = store.account(id: job.route)
-                        onDismiss()
-                        store.signIn(expected: acc)
-                    } label: {
-                        Text(displayImage != nil ? "Đăng nhập để xem ảnh gốc" : "Đăng nhập để xem ảnh")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 10)
-                            .background(MayTheme.blue)
-                            .clipShape(Capsule())
-                    }
-                    .padding(.bottom, 18)
+                Button("Đăng nhập lại") {
+                    let acc = store.account(id: job.route)
+                    onDismiss()
+                    store.signIn(expected: acc)
                 }
-            } else if let hintText {
-                VStack {
-                    Spacer()
-                    Text(hintText)
-                        .font(.footnote.weight(.medium))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
-                        .background(Color.black.opacity(0.72))
-                        .clipShape(Capsule())
-                        .padding(.bottom, 18)
+                .buttonStyle(.borderedProminent)
+            } else if loadError && displayImage == nil {
+                VStack(spacing: 8) {
+                    Image(systemName: "photo")
+                        .font(.largeTitle)
+                        .foregroundColor(.secondary)
+                    if let url = job.driveFileURL {
+                        Link("Mở trên Drive", destination: url)
+                            .font(.subheadline.weight(.semibold))
+                    }
                 }
             }
         }
         .task(id: job.id) {
-            await loadFullPhoto()
+            await loadInstantPhoto()
         }
     }
 
-    private func loadFullPhoto() async {
+    private func loadInstantPhoto() async {
         needsAuth = false
-        hintText = "Đang mở ảnh…"
+        loadError = false
 
-        if let mini = await store.loadThumbnail(for: job) {
-            displayImage = mini
+        // 0ms RAM hit -> no spinner, no blurry placeholder!
+        if let instant = store.cachedDisplayImage(for: job.id) {
+            displayImage = instant
+            isLoading = false
+            return
         }
 
+        // Show cached thumbnail only while waiting on network (if not yet cached on disk).
+        if let thumb = store.cachedThumbnail(for: job.id) {
+            displayImage = thumb
+        }
+        isLoading = displayImage == nil
+
         do {
-            let data = try await store.fetchOriginalData(for: job, cacheForViewing: true)
-            if let decoded = UIImage(data: data) {
-                displayImage = decoded
-                hintText = nil
-            } else {
-                hintText = job.isUploaded ? "Mở Drive để xem ảnh này" : "Không thể hiển thị định dạng ảnh này."
-            }
+            let sharp = try await store.loadDisplayImage(for: job)
+            displayImage = sharp
+            isLoading = false
         } catch let err as MayError where err.code == .auth {
             needsAuth = true
-            hintText = nil
+            isLoading = false
         } catch {
-            hintText = job.isUploaded ? "Mở Drive để xem ảnh này" : "Không thể hiển thị định dạng ảnh này."
+            loadError = true
+            isLoading = false
         }
     }
 }
 
 private struct ZoomableImageView: UIViewRepresentable {
     let image: UIImage
+    let onSingleTap: () -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator()
+        Coordinator(onSingleTap: onSingleTap)
     }
 
     func makeUIView(context: Context) -> UIScrollView {
         let scrollView = UIScrollView()
         scrollView.delegate = context.coordinator
         scrollView.minimumZoomScale = 1.0
-        scrollView.maximumZoomScale = 4.5
+        scrollView.maximumZoomScale = 5.0
         scrollView.showsHorizontalScrollIndicator = false
         scrollView.showsVerticalScrollIndicator = false
         scrollView.bouncesZoom = true
@@ -265,12 +396,19 @@ private struct ZoomableImageView: UIViewRepresentable {
 
         let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
+
+        let singleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleSingleTap))
+        singleTap.numberOfTapsRequired = 1
+        singleTap.require(toFail: doubleTap)
+
         scrollView.addGestureRecognizer(doubleTap)
+        scrollView.addGestureRecognizer(singleTap)
 
         return scrollView
     }
 
     func updateUIView(_ uiView: UIScrollView, context: Context) {
+        context.coordinator.onSingleTap = onSingleTap
         if context.coordinator.imageView?.image !== image {
             context.coordinator.imageView?.image = image
             uiView.setZoomScale(1.0, animated: false)
@@ -280,9 +418,18 @@ private struct ZoomableImageView: UIViewRepresentable {
     final class Coordinator: NSObject, UIScrollViewDelegate {
         weak var imageView: UIImageView?
         weak var scrollView: UIScrollView?
+        var onSingleTap: () -> Void
+
+        init(onSingleTap: @escaping () -> Void) {
+            self.onSingleTap = onSingleTap
+        }
 
         func viewForZooming(in scrollView: UIScrollView) -> UIView? {
             imageView
+        }
+
+        @objc func handleSingleTap() {
+            onSingleTap()
         }
 
         @objc func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
@@ -292,8 +439,8 @@ private struct ZoomableImageView: UIViewRepresentable {
             } else {
                 let point = recognizer.location(in: imageView)
                 let size = CGSize(
-                    width: scrollView.bounds.width / 2.5,
-                    height: scrollView.bounds.height / 2.5
+                    width: scrollView.bounds.width / 2.6,
+                    height: scrollView.bounds.height / 2.6
                 )
                 let rect = CGRect(
                     x: point.x - size.width / 2,
