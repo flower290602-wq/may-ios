@@ -1,0 +1,9 @@
+# Xcode & Build outputs
+May.xcodeproj/
+build/
+DerivedData/
+*.ipa
+*.xcarchive
+*.DS_Store
+xcuserdata/
+*.xcuserstate
