@@ -7,6 +7,7 @@ struct LibraryView: View {
     @State private var showPhotoPicker = false
     @State private var showCamera = false
     @State private var showCreateAlbum = false
+    @State private var showRenewalSheet = false
     @State private var lightbox: LightboxSelection?
 
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 1.5), count: 3)
@@ -35,10 +36,15 @@ struct LibraryView: View {
                 }
                 .background(Color(.systemBackground))
 
-                if !store.importingStatus.isEmpty || store.activeUploadJobId != nil {
-                    activePill
-                        .padding(.bottom, 12)
+                VStack(spacing: 8) {
+                    if let info = store.provisioningInfo, info.shouldShowBanner {
+                        renewalWarningPill(info)
+                    }
+                    if !store.importingStatus.isEmpty || store.activeUploadJobId != nil {
+                        activePill
+                    }
                 }
+                .padding(.bottom, 12)
             }
             .navigationTitle("Thư viện")
             .navigationBarTitleDisplayMode(.large)
@@ -68,6 +74,12 @@ struct LibraryView: View {
             }
             .sheet(isPresented: $showCreateAlbum) {
                 CreateAlbumSheet()
+            }
+            .sheet(isPresented: $showRenewalSheet) {
+                NavigationStack {
+                    RenewalDetailView(isSheet: true)
+                }
+                .presentationDetents([.medium])
             }
             .fullScreenCover(item: $lightbox) { selection in
                 LightboxView(selection: selection)
@@ -130,6 +142,31 @@ struct LibraryView: View {
             Image(systemName: "plus")
                 .font(.system(size: 17, weight: .semibold))
         }
+    }
+
+    private func renewalWarningPill(_ info: ProvisioningInfo) -> some View {
+        let tint: Color = info.urgency == .warning ? MayTheme.warning : MayTheme.danger
+        return Button {
+            showRenewalSheet = true
+        } label: {
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(tint)
+                    .frame(width: 8, height: 8)
+                Text("Gia hạn Mây · \(info.compactRemainingText)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.primary)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(.secondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(Capsule().stroke(tint.opacity(0.35), lineWidth: 1))
+            .shadow(color: Color.black.opacity(0.1), radius: 8, y: 2)
+        }
+        .buttonStyle(.plain)
     }
 
     private var activePill: some View {

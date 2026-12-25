@@ -76,6 +76,23 @@ struct AppConfig: Codable, Equatable {
     var drives: [DriveAccount] = []
     var target: String = "auto"
     var googleClientID: String = ""
+    var renewalReminderEnabled: Bool = false
+
+    enum CodingKeys: String, CodingKey {
+        case albums, album, drives, target, googleClientID, renewalReminderEnabled
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        albums = try c.decodeIfPresent([String].self, forKey: .albums) ?? ["Ảnh iPhone"]
+        album = try c.decodeIfPresent(String.self, forKey: .album) ?? "Ảnh iPhone"
+        drives = try c.decodeIfPresent([DriveAccount].self, forKey: .drives) ?? []
+        target = try c.decodeIfPresent(String.self, forKey: .target) ?? "auto"
+        googleClientID = try c.decodeIfPresent(String.self, forKey: .googleClientID) ?? ""
+        renewalReminderEnabled = try c.decodeIfPresent(Bool.self, forKey: .renewalReminderEnabled) ?? false
+    }
 }
 
 struct AccessGrant: Codable, Equatable, Sendable {

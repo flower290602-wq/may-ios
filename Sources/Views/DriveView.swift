@@ -83,6 +83,21 @@ struct DriveView: View {
                         .disabled(store.isRefreshingDrives)
                     }
 
+                    if let info = store.provisioningInfo {
+                        NavigationLink {
+                            RenewalDetailView()
+                        } label: {
+                            HStack {
+                                Label("Gia hạn", systemImage: info.shouldShowBanner ? "exclamationmark.triangle.fill" : "clock")
+                                    .foregroundColor(info.shouldShowBanner ? renewalColor(info.urgency) : .primary)
+                                Spacer()
+                                Text(info.compactRemainingText)
+                                    .font(.subheadline)
+                                    .foregroundColor(renewalColor(info.urgency))
+                            }
+                        }
+                    }
+
                     NavigationLink {
                         AdvancedSettingsView()
                     } label: {
@@ -144,6 +159,14 @@ struct DriveView: View {
         .padding(.vertical, 4)
     }
 
+    private func renewalColor(_ urgency: RenewalUrgency) -> Color {
+        switch urgency {
+        case .healthy: return .secondary
+        case .warning: return MayTheme.warning
+        case .urgent, .expired: return MayTheme.danger
+        }
+    }
+
     private func quotaSubtitle(_ acc: DriveAccount, ready: Bool) -> String {
         if !ready { return "Cần đăng nhập lại" }
         if acc.offline { return "Không phản hồi" }
@@ -151,6 +174,110 @@ struct DriveView: View {
             return "Còn \(MayConstants.formatBytes(acc.remaining)) / \(MayConstants.formatBytes(acc.total))"
         }
         return "Đã dùng \(MayConstants.formatBytes(acc.used))"
+    }
+}
+
+struct RenewalDetailView: View {
+    @EnvironmentObject private var store: MayStore
+    @Environment(\.dismiss) private var dismiss
+    var isSheet: Bool = false
+
+    private var reminderBinding: Binding<Bool> {
+        Binding(
+            get: { store.config.renewalReminderEnabled },
+            set: { newValue in
+                Task { await store.setRenewalReminderEnabled(newValue) }
+            }
+        )
+    }
+
+    var body: some View {
+        List {
+            if let info = store.provisioningInfo {
+                let tint = statusColor(info.urgency)
+                Section {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text(info.detailedRemainingText)
+                                .font(.title3.weight(.semibold))
+                                .foregroundColor(info.shouldShowBanner ? tint : .primary)
+                            Spacer()
+                            Text(statusTag(info.urgency))
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(tint)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(tint.opacity(0.14), in: Capsule())
+                        }
+
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(Color(.systemFill))
+                                Capsule()
+                                    .fill(tint)
+                                    .frame(width: max(4, geo.size.width * info.remainingFraction))
+                            }
+                        }
+                        .frame(height: 6)
+                    }
+                    .padding(.vertical, 4)
+
+                    LabeledContent("Hết hạn", value: formatDate(info.expirationDate))
+                    if let created = info.creationDate {
+                        LabeledContent("Đã ký lúc", value: formatDate(created))
+                    }
+                }
+
+                Section {
+                    Toggle("Nhắc trước 24g & 6g", isOn: reminderBinding)
+                } footer: {
+                    Text("Bật máy tính chung Wi-Fi để Sideloadly tự gia hạn mà không cần cắm cáp.")
+                }
+            } else {
+                Section {
+                    Text("Không đọc được hạn chứng chỉ trên thiết bị này.")
+                        .foregroundColor(.secondary)
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("Gia hạn")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if isSheet {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Xong") { dismiss() }
+                }
+            }
+        }
+        .onAppear {
+            Task { await store.refreshProvisioningStatus() }
+        }
+    }
+
+    private func statusColor(_ urgency: RenewalUrgency) -> Color {
+        switch urgency {
+        case .healthy: return MayTheme.success
+        case .warning: return MayTheme.warning
+        case .urgent, .expired: return MayTheme.danger
+        }
+    }
+
+    private func statusTag(_ urgency: RenewalUrgency) -> String {
+        switch urgency {
+        case .healthy: return "Còn hạn"
+        case .warning: return "Nên gia hạn"
+        case .urgent: return "Sắp hết hạn"
+        case .expired: return "Hết hạn"
+        }
+    }
+
+    private func formatDate(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "vi_VN")
+        f.dateStyle = .medium
+        f.timeStyle = .short
+        return f.string(from: date)
     }
 }
 

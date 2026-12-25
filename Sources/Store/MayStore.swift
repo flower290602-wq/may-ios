@@ -15,6 +15,7 @@ final class MayStore: ObservableObject {
     @Published var toastMessage: String? = nil
     @Published var showClientIDSheet: Bool = false
     @Published var isRefreshingDrives: Bool = false
+    @Published var provisioningInfo: ProvisioningInfo? = nil
 
     private let store = LocalStore.shared
     private let drive = GoogleDriveService.shared
@@ -55,13 +56,42 @@ final class MayStore: ObservableObject {
         self.jobs = LocalStore.shared.loadJobs()
         self.thumbCache.countLimit = 260
         self.displayImageCache.countLimit = 24
+        self.provisioningInfo = ProvisioningService.readEmbeddedProfile()
 
         startNetworkMonitoring()
         Task {
+            await refreshProvisioningStatus()
             await refreshSignedInCache()
             await resumeGoogle()
             pump()
         }
+    }
+
+    func refreshProvisioningStatus() async {
+        let info = ProvisioningService.readEmbeddedProfile()
+        provisioningInfo = info
+        if let info, config.renewalReminderEnabled {
+            await ProvisioningService.scheduleRemindersIfAuthorized(for: info)
+        }
+    }
+
+    func setRenewalReminderEnabled(_ enabled: Bool) async {
+        guard enabled else {
+            config.renewalReminderEnabled = false
+            persistConfig()
+            ProvisioningService.cancelReminders()
+            return
+        }
+        guard let info = provisioningInfo ?? ProvisioningService.readEmbeddedProfile() else {
+            config.renewalReminderEnabled = false
+            persistConfig()
+            return
+        }
+        provisioningInfo = info
+        let granted = await ProvisioningService.requestAndScheduleReminders(for: info)
+        config.renewalReminderEnabled = granted
+        persistConfig()
+        notify(granted ? "Sẽ nhắc trước khi hết hạn 24 giờ & 6 giờ." : "Hãy bật Thông báo cho Mây trong Cài đặt iPhone.")
     }
 
     var effectiveClientID: String {

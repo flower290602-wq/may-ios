@@ -16,6 +16,7 @@ struct MayApp: App {
                 .onChange(of: scenePhase) { newPhase in
                     if newPhase == .active {
                         Task {
+                            await store.refreshProvisioningStatus()
                             await store.resumeGoogle()
                             store.pump()
                         }
