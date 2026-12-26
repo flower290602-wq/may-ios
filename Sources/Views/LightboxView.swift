@@ -11,6 +11,7 @@ private struct LightboxSharePayload: Identifiable {
 struct LightboxView: View {
     @EnvironmentObject private var store: MayStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
 
     @State private var items: [PhotoJob]
     @State private var currentId: String
@@ -75,14 +76,65 @@ struct LightboxView: View {
                     bottomBar
                 }
                 .transition(.opacity)
+            } else if currentJob?.isVideo == true {
+                // Minimal top-center pill so AVPlayerViewController owns 100% edge-to-edge screen without corner icon overlap.
+                VStack {
+                    HStack(spacing: 14) {
+                        Button {
+                            dismiss()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "chevron.left")
+                                    .font(.system(size: 13, weight: .bold))
+                                Text("Đóng")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundColor(.white)
+                        }
+
+                        Divider()
+                            .frame(height: 14)
+                            .background(Color.white.opacity(0.35))
+
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                showChrome = true
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(.white)
+                                .frame(width: 24, height: 22)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 7)
+                    .background(Color.black.opacity(0.5), in: Capsule())
+                    .padding(.top, 8)
+                    Spacer()
+                }
+                .transition(.opacity)
             }
         }
         .statusBarHidden(!showChrome)
         .onAppear {
             store.prefetchLightbox(items: items, around: currentIndex)
+            if currentJob?.isVideo == true {
+                showChrome = false
+            }
         }
         .onChange(of: currentId) { _ in
             store.prefetchLightbox(items: items, around: currentIndex)
+            if currentJob?.isVideo == true && verticalSizeClass == .compact {
+                showChrome = false
+            }
+        }
+        .onChange(of: verticalSizeClass) { sizeClass in
+            if sizeClass == .compact && currentJob?.isVideo == true {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    showChrome = false
+                }
+            }
         }
         .sheet(isPresented: $showInfo) {
             if let job = currentJob {
@@ -171,8 +223,22 @@ struct LightboxView: View {
 
             Spacer()
 
-            statusIndicator
-                .frame(width: 36, height: 36)
+            HStack(spacing: 4) {
+                if currentJob?.isVideo == true {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showChrome = false
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(.primary)
+                            .frame(width: 34, height: 36)
+                    }
+                }
+                statusIndicator
+                    .frame(width: 36, height: 36)
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -208,7 +274,7 @@ struct LightboxView: View {
 
     private var bottomBar: some View {
         VStack(spacing: 10) {
-            if items.count > 1 {
+            if items.count > 1 && verticalSizeClass != .compact {
                 filmstrip
             }
 
@@ -480,8 +546,7 @@ private struct LightboxVideoPage: View {
 
             if let player {
                 NativeVideoPlayerView(player: player)
-                    .padding(.top, 56)
-                    .padding(.bottom, 108)
+                    .ignoresSafeArea()
             } else {
                 if let thumb = store.cachedThumbnail(for: job.id) {
                     Image(uiImage: thumb)
