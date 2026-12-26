@@ -325,7 +325,8 @@ enum MediaService {
         )
 
         let outURL = FileManager.default.temporaryDirectory.appendingPathComponent("may_vid_\(UUID().uuidString).mp4")
-        guard let exporter = AVAssetExportSession(asset: composition, presetName: AVAssetExportPreset1920x1080)
+        guard let exporter = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHEVC1920x1080)
+            ?? AVAssetExportSession(asset: composition, presetName: AVAssetExportPreset1920x1080)
             ?? AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else {
             return nil
         }

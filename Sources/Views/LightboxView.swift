@@ -865,10 +865,7 @@ private final class VideoPageViewController: UIViewController, LightboxItemPage 
             statusObserver = prepared.item.observe(\.status, options: [.new]) { [weak self] item, _ in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    if item.status == .readyToPlay {
-                        self.thumbView.isHidden = true
-                        self.player?.playImmediately(atRate: 1.0)
-                    } else if item.status == .failed {
+                    if item.status == .failed {
                         self.spinner.stopAnimating()
                         self.hasPreparedStream = false
                     }
@@ -889,7 +886,8 @@ private final class VideoPageViewController: UIViewController, LightboxItemPage 
                 }
             }
 
-            avPlayer.playImmediately(atRate: 1.0)
+            // Let AVPlayer's stall-minimizer build a smooth buffer before starting (eliminates black flashes!).
+            avPlayer.play()
         } catch let err as MayError where err.code == .auth {
             spinner.stopAnimating()
             reauthButton.isHidden = false

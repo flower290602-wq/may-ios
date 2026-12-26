@@ -3,14 +3,14 @@ import Foundation
 import UIKit
 import UniformTypeIdentifiers
 
-// MARK: - In-Memory LRU Video Chunk Cache (0 bytes on flash, instant replay when swiping back!)
+// MARK: - In-Memory LRU Video Cache (64 MB RAM max, 0 bytes on flash)
 
 final class VideoChunkCache: @unchecked Sendable {
     static let shared = VideoChunkCache()
-    static let blockSize: Int64 = 1_048_576 // 1 MB aligned blocks
+    static let blockSize: Int64 = 1_048_576 // 1 MB aligned stream blocks
 
     private let lock = NSLock()
-    private let maxBytes: Int = 36 * 1024 * 1024 // 36 MB RAM cap
+    private let maxBytes: Int = 64 * 1024 * 1024
     private var entries: [String: Data] = [:]
     private var order: [String] = []
     private var totalBytes: Int = 0
@@ -26,36 +26,48 @@ final class VideoChunkCache: @unchecked Sendable {
         }
     }
 
-    private func key(fileId: String, blockIndex: Int64) -> String {
-        "\(fileId)#\(blockIndex)"
+    func getBlock(fileId: String, blockIndex: Int64) -> Data? {
+        get(key: "b:\(fileId)#\(blockIndex)")
     }
 
-    func get(fileId: String, blockIndex: Int64) -> Data? {
-        let k = key(fileId: fileId, blockIndex: blockIndex)
+    func putBlock(fileId: String, blockIndex: Int64, data: Data) {
+        guard !data.isEmpty, data.count <= Int(Self.blockSize) else { return }
+        put(key: "b:\(fileId)#\(blockIndex)", data: data)
+    }
+
+    /// Caches exact small header/moov ranges so replaying .mov/.mp4 hits 100% RAM (0 network hops!).
+    func getRange(fileId: String, start: Int64, end: Int64) -> Data? {
+        get(key: "r:\(fileId)#\(start)-\(end)")
+    }
+
+    func putRange(fileId: String, start: Int64, end: Int64, data: Data) {
+        guard !data.isEmpty, data.count <= 2 * 1024 * 1024 else { return }
+        put(key: "r:\(fileId)#\(start)-\(end)", data: data)
+    }
+
+    private func get(key: String) -> Data? {
         lock.lock()
         defer { lock.unlock() }
-        guard let data = entries[k] else { return nil }
-        if let idx = order.firstIndex(of: k) {
+        guard let data = entries[key] else { return nil }
+        if let idx = order.firstIndex(of: key) {
             order.remove(at: idx)
-            order.append(k)
+            order.append(key)
         }
         return data
     }
 
-    func put(fileId: String, blockIndex: Int64, data: Data) {
-        guard !data.isEmpty, data.count <= Int(Self.blockSize) else { return }
-        let k = key(fileId: fileId, blockIndex: blockIndex)
+    private func put(key: String, data: Data) {
         lock.lock()
         defer { lock.unlock() }
 
-        if let existing = entries[k] {
+        if let existing = entries[key] {
             totalBytes -= existing.count
-            if let idx = order.firstIndex(of: k) {
+            if let idx = order.firstIndex(of: key) {
                 order.remove(at: idx)
             }
         }
-        entries[k] = data
-        order.append(k)
+        entries[key] = data
+        order.append(key)
         totalBytes += data.count
 
         while totalBytes > maxBytes, !order.isEmpty {
@@ -75,31 +87,37 @@ final class VideoChunkCache: @unchecked Sendable {
     }
 }
 
-// MARK: - Block-Aligned Realtime Google Drive Video Streamer
+// MARK: - Continuous Single-Pipe Google Drive Video Streamer
 
-/// Streams videos directly from Google Drive using strict HTTP Byte-Range (Accept-Encoding: identity)
-/// in 1 MB live-forwarded chunks backed by a 36 MB RAM LRU cache:
-/// - Small probes (e.g. bytes=0-1 or moov atom) finish immediately once requestedLength arrives (never stalls!).
-/// - Playback streams live as TCP packets arrive (~1s startup).
-/// - Swiping away and back replays cached blocks in ~0.1s with 0 bytes written to flash.
+/// Streams videos directly from Google Drive at full line speed using ONE continuous HTTP/2 Range pipe
+/// (`Range: bytes=start-`, `Accept-Encoding: identity`) while caching 1 MB blocks + moov headers in 64 MB RAM:
+/// - Bounded probes (bytes=0-1, moov atom) finish immediately once exact requested bytes arrive.
+/// - Playback streams continuously down 1 pipe at maximum Wi-Fi/4G speed (zero stop-and-wait pauses!).
+/// - Swiping away & back replays from 64 MB RAM cache instantaneously with 0 bytes written to flash.
 final class DriveVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDataDelegate, @unchecked Sendable {
     static let customScheme = "maydrive"
 
     private final class RequestState {
         let loadingRequest: AVAssetResourceLoadingRequest
         var currentOffset: Int64
-        let endOffset: Int64 // exclusive; Int64.max if requestsAllDataToEndOfResource and total unknown
+        let endOffset: Int64 // exclusive; Int64.max when requestsAllDataToEndOfResource and size unknown
         let isUnbounded: Bool
+        let rangeCacheKey: (Int64, Int64)? // non-nil for small bounded probes/moov atoms
+
         var currentTask: URLSessionDataTask?
         var currentTaskId: Int?
-        var activeBlockIndex: Int64?
-        var activeFetchStart: Int64 = 0
-        var activeFetchEnd: Int64 = 0 // inclusive
-        var activeStreamCursor: Int64 = 0
-        var activeBlockBuffer = Data()
-        var activeResponseWas206 = false
+        var streamCursor: Int64 = 0
+        var responseWas206 = false
         var retriedAuth = false
         var isFinished = false
+
+        // Accumulator for small bounded range cache (headers / moov atoms).
+        var exactRangeBuffer = Data()
+
+        // Rolling 1 MB aligned block accumulator populated on the fly during continuous streaming.
+        var accumBlockIndex: Int64 = -1
+        var accumBlockNextOffset: Int64 = 0
+        var accumBlockData = Data()
 
         init(loadingRequest: AVAssetResourceLoadingRequest, knownSize: Int64) {
             self.loadingRequest = loadingRequest
@@ -109,14 +127,74 @@ final class DriveVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, U
                 self.isUnbounded = dataReq.requestsAllDataToEndOfResource
                 if dataReq.requestsAllDataToEndOfResource {
                     self.endOffset = knownSize > 0 ? knownSize : Int64.max
+                    self.rangeCacheKey = nil
                 } else {
-                    self.endOffset = start + max(1, Int64(dataReq.requestedLength))
+                    let len = max(1, Int64(dataReq.requestedLength))
+                    self.endOffset = start + len
+                    self.rangeCacheKey = (len <= 1_500_000) ? (start, start + len - 1) : nil
                 }
             } else {
                 self.currentOffset = 0
                 self.endOffset = 0
                 self.isUnbounded = false
+                self.rangeCacheKey = nil
             }
+        }
+
+        func ingestIntoBlockCache(fileId: String, packetStart: Int64, data: Data) {
+            guard !data.isEmpty else { return }
+            let blockSize = VideoChunkCache.blockSize
+            var offsetInData = 0
+            let totalCount = data.count
+
+            while offsetInData < totalCount {
+                let absPos = packetStart + Int64(offsetInData)
+                let blkIdx = absPos / blockSize
+                let blkStart = blkIdx * blockSize
+                let blkEnd = blkStart + blockSize
+
+                if accumBlockIndex != blkIdx {
+                    // Only start capturing a block if we land cleanly on its start boundary.
+                    if absPos == blkStart {
+                        accumBlockIndex = blkIdx
+                        accumBlockNextOffset = blkStart
+                        accumBlockData.removeAll(keepingCapacity: true)
+                        accumBlockData.reserveCapacity(Int(blockSize))
+                    } else {
+                        // Skip ahead to the start of the next 1 MB boundary inside this packet (if any).
+                        let skip = Int(blkEnd - absPos)
+                        offsetInData += skip
+                        continue
+                    }
+                }
+
+                if absPos != accumBlockNextOffset {
+                    accumBlockIndex = -1
+                    accumBlockData.removeAll(keepingCapacity: false)
+                    let skip = Int(blkEnd - absPos)
+                    offsetInData += skip
+                    continue
+                }
+
+                let take = min(totalCount - offsetInData, Int(blkEnd - absPos))
+                accumBlockData.append(data.subdata(in: offsetInData..<(offsetInData + take)))
+                accumBlockNextOffset += Int64(take)
+                offsetInData += take
+
+                if accumBlockData.count == Int(blockSize) {
+                    VideoChunkCache.shared.putBlock(fileId: fileId, blockIndex: blkIdx, data: accumBlockData)
+                    accumBlockIndex = -1
+                    accumBlockData.removeAll(keepingCapacity: false)
+                }
+            }
+        }
+
+        func flushFinalBlockAtEOF(fileId: String) {
+            if accumBlockIndex >= 0 && !accumBlockData.isEmpty {
+                VideoChunkCache.shared.putBlock(fileId: fileId, blockIndex: accumBlockIndex, data: accumBlockData)
+            }
+            accumBlockIndex = -1
+            accumBlockData.removeAll(keepingCapacity: false)
         }
     }
 
@@ -137,7 +215,7 @@ final class DriveVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, U
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.httpMaximumConnectionsPerHost = 4
         cfg.timeoutIntervalForRequest = 30
-        cfg.timeoutIntervalForResource = 600
+        cfg.timeoutIntervalForResource = 1800
         cfg.waitsForConnectivity = true
         let opQueue = OperationQueue()
         opQueue.underlyingQueue = loaderQueue
@@ -161,7 +239,7 @@ final class DriveVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, U
         let asset = AVURLAsset(url: url)
         asset.resourceLoader.setDelegate(self, queue: loaderQueue)
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 4.0
+        item.preferredForwardBufferDuration = 8.0
         return item
     }
 
@@ -224,7 +302,7 @@ final class DriveVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, U
 
         let state = RequestState(loadingRequest: loadingRequest, knownSize: totalLength)
         statesByRequest[ObjectIdentifier(loadingRequest)] = state
-        pumpState(state)
+        startState(state)
         return true
     }
 
@@ -242,43 +320,50 @@ final class DriveVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, U
         state.currentTask = nil
     }
 
-    // MARK: - Block-Aligned Cache & Network Pump (runs on loaderQueue)
+    // MARK: - Cache Hit Check & Single-Pipe Launch (runs on loaderQueue)
 
-    private func pumpState(_ state: RequestState) {
+    private func startState(_ state: RequestState) {
         guard !isInvalidated, !state.isFinished, !state.loadingRequest.isCancelled else {
             cleanupState(state)
             return
         }
 
-        // Info-only request when totalLength wasn't known upfront.
+        // Info-only request when totalLength was unknown.
         if state.loadingRequest.dataRequest == nil {
-            fetchRange(for: state, fetchStart: 0, fetchEnd: 1, blockIndex: nil, forceRefreshToken: false)
+            openStream(for: state, fetchOrigin: 0, rangeHeader: "bytes=0-1", forceRefreshToken: false)
             return
         }
 
-        let blockSize = VideoChunkCache.blockSize
+        // 1. Instant 0ms hit for previously cached small ranges (probes & .mov moov atoms!).
+        if let (rs, re) = state.rangeCacheKey,
+           let exact = VideoChunkCache.shared.getRange(fileId: fileId, start: rs, end: re) {
+            state.loadingRequest.dataRequest?.respond(with: exact)
+            state.currentOffset = state.endOffset
+            finishState(state, error: nil)
+            return
+        }
 
-        // 1. Drain any consecutive already-cached 1 MB blocks immediately at 0ms!
+        // 2. Drain any consecutive already-cached 1 MB blocks immediately at 0ms!
+        let blockSize = VideoChunkCache.blockSize
         while state.currentOffset < state.endOffset {
             if totalLength > 0 && state.currentOffset >= totalLength {
                 finishState(state, error: nil)
                 return
             }
-            let blockIdx = state.currentOffset / blockSize
-            guard let cached = VideoChunkCache.shared.get(fileId: fileId, blockIndex: blockIdx) else {
+            let blkIdx = state.currentOffset / blockSize
+            guard let cached = VideoChunkCache.shared.getBlock(fileId: fileId, blockIndex: blkIdx) else {
                 break
             }
-            let blockStart = blockIdx * blockSize
-            let localStart = Int(state.currentOffset - blockStart)
+            let blkStart = blkIdx * blockSize
+            let localStart = Int(state.currentOffset - blkStart)
             if localStart >= cached.count {
-                // Reached actual EOF inside the final cached block.
                 finishState(state, error: nil)
                 return
             }
-            let remainingInRequest = state.endOffset == Int64.max
+            let remaining = state.endOffset == Int64.max
                 ? Int64(cached.count - localStart)
                 : (state.endOffset - state.currentOffset)
-            let take = Int(min(Int64(cached.count - localStart), remainingInRequest))
+            let take = Int(min(Int64(cached.count - localStart), remaining))
             if take <= 0 {
                 finishState(state, error: nil)
                 return
@@ -288,45 +373,27 @@ final class DriveVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, U
             state.currentOffset += Int64(take)
         }
 
-        // Done if entire request was satisfied from RAM cache!
         if state.currentOffset >= state.endOffset || (totalLength > 0 && state.currentOffset >= totalLength) {
             finishState(state, error: nil)
             return
         }
 
-        // 2. Decide next network range to fetch.
-        let remaining = state.endOffset == Int64.max ? blockSize : (state.endOffset - state.currentOffset)
-
-        // Tiny probe (like AVPlayer's initial 2-byte Content-Range check): fetch exact bytes for minimum latency!
-        if !state.isUnbounded && remaining <= 64 {
-            let fetchStart = state.currentOffset
-            let fetchEnd = fetchStart + remaining - 1
-            fetchRange(for: state, fetchStart: fetchStart, fetchEnd: fetchEnd, blockIndex: nil, forceRefreshToken: false)
-            return
+        // 3. Open ONE SINGLE continuous HTTP/2 Range pipe for the entire remaining span (ZERO stop-and-wait!).
+        let rangeHeader: String
+        let fetchOrigin: Int64
+        if state.isUnbounded {
+            // If streaming starts right after the tiny ftyp header (e.g. byte 36), align to 0 so Block 0 caches cleanly!
+            fetchOrigin = state.currentOffset < 16_384 ? 0 : state.currentOffset
+            rangeHeader = "bytes=\(fetchOrigin)-"
+        } else {
+            fetchOrigin = state.currentOffset
+            let lastByte = max(state.currentOffset, state.endOffset - 1)
+            rangeHeader = "bytes=\(fetchOrigin)-\(lastByte)"
         }
-
-        // Fetch a 1 MB aligned block so it streams live AND gets cached for instant replay/seeking!
-        let blockIdx = state.currentOffset / blockSize
-        let blockStart = blockIdx * blockSize
-        var blockEnd = blockStart + blockSize - 1
-        if totalLength > 0 {
-            blockEnd = min(blockEnd, totalLength - 1)
-        }
-        if blockEnd < blockStart {
-            finishState(state, error: nil)
-            return
-        }
-
-        fetchRange(for: state, fetchStart: blockStart, fetchEnd: blockEnd, blockIndex: blockIdx, forceRefreshToken: false)
+        openStream(for: state, fetchOrigin: fetchOrigin, rangeHeader: rangeHeader, forceRefreshToken: false)
     }
 
-    private func fetchRange(
-        for state: RequestState,
-        fetchStart: Int64,
-        fetchEnd: Int64,
-        blockIndex: Int64?,
-        forceRefreshToken: Bool
-    ) {
+    private func openStream(for state: RequestState, fetchOrigin: Int64, rangeHeader: String, forceRefreshToken: Bool) {
         let acc = self.account
         let cid = self.clientID
         let fid = self.fileId
@@ -353,20 +420,12 @@ final class DriveVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, U
                     req.httpMethod = "GET"
                     req.cachePolicy = .reloadIgnoringLocalCacheData
                     req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-                    // CRITICAL: Disable gzip so Google Drive always honors Range and returns 206 Partial Content!
                     req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-                    req.setValue("bytes=\(fetchStart)-\(fetchEnd)", forHTTPHeaderField: "Range")
+                    req.setValue(rangeHeader, forHTTPHeaderField: "Range")
 
-                    state.activeBlockIndex = blockIndex
-                    state.activeFetchStart = fetchStart
-                    state.activeFetchEnd = fetchEnd
-                    state.activeStreamCursor = fetchStart
-                    state.activeBlockBuffer.removeAll(keepingCapacity: true)
-                    if blockIndex != nil {
-                        let cap = Int(min(VideoChunkCache.blockSize, fetchEnd - fetchStart + 1))
-                        state.activeBlockBuffer.reserveCapacity(max(0, cap))
-                    }
-                    state.activeResponseWas206 = false
+                    state.streamCursor = fetchOrigin
+                    state.responseWas206 = false
+                    state.exactRangeBuffer.removeAll(keepingCapacity: false)
 
                     let task = self.streamSession.dataTask(with: req)
                     let tid = task.taskIdentifier
@@ -412,7 +471,7 @@ final class DriveVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, U
         statesByRequest.removeValue(forKey: ObjectIdentifier(state.loadingRequest))
     }
 
-    // MARK: - URLSessionDataDelegate (all callbacks run serially on loaderQueue)
+    // MARK: - URLSessionDataDelegate (runs serially on loaderQueue)
 
     func urlSession(
         _ session: URLSession,
@@ -438,13 +497,10 @@ final class DriveVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, U
             state.currentTask = nil
             state.currentTaskId = nil
             completionHandler(.cancel)
-            fetchRange(
-                for: state,
-                fetchStart: state.activeFetchStart,
-                fetchEnd: state.activeFetchEnd,
-                blockIndex: state.activeBlockIndex,
-                forceRefreshToken: true
-            )
+            let retryRange = state.isUnbounded
+                ? "bytes=\(state.currentOffset)-"
+                : "bytes=\(state.currentOffset)-\(max(state.currentOffset, state.endOffset - 1))"
+            openStream(for: state, fetchOrigin: state.currentOffset, rangeHeader: retryRange, forceRefreshToken: true)
             return
         }
 
@@ -465,13 +521,11 @@ final class DriveVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, U
         }
 
         if http.statusCode == 206 {
-            state.activeResponseWas206 = true
-            state.activeStreamCursor = parseRangeStart(from: http) ?? state.activeFetchStart
+            state.responseWas206 = true
+            state.streamCursor = parseRangeStart(from: http) ?? state.streamCursor
         } else {
-            // Server ignored Range and returned 200 OK from byte 0; slice cleanly and cancel once satisfied!
-            state.activeResponseWas206 = false
-            state.activeStreamCursor = 0
-            state.activeBlockIndex = nil
+            state.responseWas206 = false
+            state.streamCursor = 0
         }
 
         if state.loadingRequest.dataRequest == nil {
@@ -490,16 +544,13 @@ final class DriveVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, U
             return
         }
 
-        let packetStart = state.activeStreamCursor
+        let packetStart = state.streamCursor
         let packetEnd = packetStart + Int64(data.count)
-        state.activeStreamCursor = packetEnd
+        state.streamCursor = packetEnd
 
-        // Accumulate complete 1 MB aligned block for RAM cache when receiving 206.
-        if state.activeResponseWas206, state.activeBlockIndex != nil {
-            state.activeBlockBuffer.append(data)
-        }
+        // Populate 64 MB RAM cache on the fly as full-speed packets stream through.
+        state.ingestIntoBlockCache(fileId: fileId, packetStart: packetStart, data: data)
 
-        // Stream the overlapping slice straight into AVPlayer immediately as packets arrive!
         let wantStart = state.currentOffset
         let wantEnd = (totalLength > 0 && state.endOffset == Int64.max) ? totalLength : state.endOffset
         let overlapStart = max(packetStart, wantStart)
@@ -509,16 +560,17 @@ final class DriveVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, U
             let lo = Int(overlapStart - packetStart)
             let hi = Int(overlapEnd - packetStart)
             let slice = (lo == 0 && hi == data.count) ? data : data.subdata(in: lo..<hi)
+            if state.rangeCacheKey != nil {
+                state.exactRangeBuffer.append(slice)
+            }
             state.loadingRequest.dataRequest?.respond(with: slice)
             state.currentOffset = overlapEnd
         }
 
-        // CRITICAL: For bounded probes/requests (or 200 OK fallback), cut off IMMEDIATELY once all requested bytes arrive!
+        // Bounded probe/moov request: finish & cut off immediately once every requested byte has arrived!
         if !state.isUnbounded && state.currentOffset >= state.endOffset {
-            if let blk = state.activeBlockIndex,
-               state.activeResponseWas206,
-               Int64(state.activeBlockBuffer.count) >= (state.activeFetchEnd - state.activeFetchStart + 1) {
-                VideoChunkCache.shared.put(fileId: fileId, blockIndex: blk, data: state.activeBlockBuffer)
+            if let (rs, re) = state.rangeCacheKey, !state.exactRangeBuffer.isEmpty {
+                VideoChunkCache.shared.putRange(fileId: fileId, start: rs, end: re, data: state.exactRangeBuffer)
             }
             finishState(state, error: nil)
         }
@@ -544,22 +596,11 @@ final class DriveVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, U
             return
         }
 
-        // Save completed 1 MB block into RAM cache for 0ms seeking & instant replay!
-        if let blk = state.activeBlockIndex, state.activeResponseWas206, !state.activeBlockBuffer.isEmpty {
-            VideoChunkCache.shared.put(fileId: fileId, blockIndex: blk, data: state.activeBlockBuffer)
+        if let (rs, re) = state.rangeCacheKey, !state.exactRangeBuffer.isEmpty {
+            VideoChunkCache.shared.putRange(fileId: fileId, start: rs, end: re, data: state.exactRangeBuffer)
         }
-        state.activeBlockBuffer.removeAll(keepingCapacity: false)
-
-        // If the server returned fewer bytes than requested (true EOF), finish cleanly.
-        let reachedEOF = (totalLength > 0 && state.currentOffset >= totalLength)
-            || (state.activeStreamCursor <= state.activeFetchEnd)
-        if state.currentOffset >= state.endOffset || reachedEOF {
-            finishState(state, error: nil)
-            return
-        }
-
-        // Continue pumping next 1 MB block seamlessly.
-        pumpState(state)
+        state.flushFinalBlockAtEOF(fileId: fileId)
+        finishState(state, error: nil)
     }
 
     private func parseTotalLength(from response: HTTPURLResponse) -> Int64 {
