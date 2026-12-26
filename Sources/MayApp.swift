@@ -1,5 +1,6 @@
 import Combine
 import SwiftUI
+import UIKit
 
 @main
 struct MayApp: App {
@@ -35,9 +36,22 @@ struct MayApp: App {
 private struct RootTabView: View {
     @EnvironmentObject private var store: MayStore
 
+    private var tabSelection: Binding<AppTab> {
+        Binding(
+            get: { store.selectedTab },
+            set: { newTab in
+                if newTab == .camera {
+                    store.openCamera()
+                } else {
+                    store.selectedTab = newTab
+                }
+            }
+        )
+    }
+
     var body: some View {
-        ZStack {
-            TabView(selection: $store.selectedTab) {
+        ZStack(alignment: .bottom) {
+            TabView(selection: tabSelection) {
                 LibraryView()
                     .tabItem {
                         Label(AppTab.home.title, systemImage: AppTab.home.systemImage)
@@ -49,6 +63,12 @@ private struct RootTabView: View {
                         Label(AppTab.albums.title, systemImage: AppTab.albums.systemImage)
                     }
                     .tag(AppTab.albums)
+
+                Color.clear
+                    .tabItem {
+                        Text("")
+                    }
+                    .tag(AppTab.camera)
 
                 QueueView()
                     .tabItem {
@@ -64,10 +84,38 @@ private struct RootTabView: View {
                     .tag(AppTab.drive)
             }
 
+            // Center fast-capture camera button sitting right between the 4 tab bar icons.
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                store.openCamera()
+            } label: {
+                Image(systemName: "camera.fill")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(width: 50, height: 50)
+                    .background(
+                        LinearGradient(
+                            colors: [MayTheme.accent, Color(red: 0 / 255, green: 102 / 255, blue: 230 / 255)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        in: Circle()
+                    )
+                    .overlay(Circle().stroke(Color(.systemBackground), lineWidth: 2.5))
+                    .shadow(color: MayTheme.accent.opacity(0.32), radius: 8, y: 3)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Chụp ảnh")
+            .padding(.bottom, 2)
+            .ignoresSafeArea(.keyboard, edges: .bottom)
+
             ToastOverlay(message: store.toastMessage)
         }
         .sheet(isPresented: $store.showClientIDSheet) {
             GoogleClientIDSheet()
+        }
+        .fullScreenCover(isPresented: $store.showCamera) {
+            TimemarkCameraView()
         }
     }
 }

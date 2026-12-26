@@ -87,7 +87,6 @@ struct AlbumDetailView: View {
     let albumName: String
 
     @State private var showPhotoPicker = false
-    @State private var showCamera = false
     @State private var lightbox: LightboxSelection?
 
     private let gridColumns = Array(repeating: GridItem(.flexible(), spacing: 1.5), count: 3)
@@ -164,13 +163,18 @@ struct AlbumDetailView: View {
                         Label("Chọn từ thư viện", systemImage: "photo.on.rectangle")
                     }
                     Button {
-                        if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                            showCamera = true
-                        } else {
-                            store.notify("Thiết bị không hỗ trợ máy ảnh.")
-                        }
+                        store.openCamera(forAlbum: albumName)
                     } label: {
                         Label("Chụp ảnh", systemImage: "camera")
+                    }
+                    Divider()
+                    Button {
+                        store.setTimemarkEnabled(!store.config.timemarkEnabled)
+                    } label: {
+                        Label(
+                            "Dấu ngày giờ & vị trí",
+                            systemImage: store.config.timemarkEnabled ? "checkmark.circle.fill" : "circle"
+                        )
                     }
                 } label: {
                     Image(systemName: "plus")
@@ -185,17 +189,6 @@ struct AlbumDetailView: View {
             PhotoLibraryPicker { files in
                 store.importPickedFiles(files, album: albumName)
             }
-        }
-        .fullScreenCover(isPresented: $showCamera) {
-            CameraCapturePicker(
-                onCaptured: { file in
-                    store.importPickedFiles([file], album: albumName)
-                },
-                onError: { msg in
-                    store.notify(msg)
-                }
-            )
-            .ignoresSafeArea()
         }
         .fullScreenCover(item: $lightbox) { selection in
             LightboxView(selection: selection)

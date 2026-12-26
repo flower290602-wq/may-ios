@@ -13,7 +13,7 @@ struct PhotoLibraryPicker: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> PHPickerViewController {
         var config = PHPickerConfiguration(photoLibrary: .shared())
         config.filter = .images
-        config.selectionLimit = 0 // Unlimited multi-select
+        config.selectionLimit = 0
         config.preferredAssetRepresentationMode = .current
         let picker = PHPickerViewController(configuration: config)
         picker.delegate = context.coordinator
@@ -93,56 +93,6 @@ struct PhotoLibraryPicker: UIViewControllerRepresentable {
             group.notify(queue: .main) {
                 let ordered = collected.sorted { $0.0 < $1.0 }.map { $0.1 }
                 self.onPicked(ordered)
-            }
-        }
-    }
-}
-
-struct CameraCapturePicker: UIViewControllerRepresentable {
-    var onCaptured: (PickedMediaFile) -> Void
-    var onError: (String) -> Void
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onCaptured: onCaptured, onError: onError)
-    }
-
-    func makeUIViewController(context: Context) -> UIImagePickerController {
-        let picker = UIImagePickerController()
-        picker.sourceType = .camera
-        picker.cameraCaptureMode = .photo
-        picker.delegate = context.coordinator
-        return picker
-    }
-
-    func updateUIViewController(_ uiViewController: UIImagePickerController, context: Context) {}
-
-    final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
-        private let onCaptured: (PickedMediaFile) -> Void
-        private let onError: (String) -> Void
-
-        init(onCaptured: @escaping (PickedMediaFile) -> Void, onError: @escaping (String) -> Void) {
-            self.onCaptured = onCaptured
-            self.onError = onError
-        }
-
-        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
-            picker.dismiss(animated: true)
-        }
-
-        func imagePickerController(
-            _ picker: UIImagePickerController,
-            didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
-        ) {
-            picker.dismiss(animated: true)
-            guard let image = info[.originalImage] as? UIImage else {
-                onError("Không lấy được ảnh từ máy ảnh.")
-                return
-            }
-            do {
-                let file = try MediaService.writeCameraImage(image)
-                onCaptured(file)
-            } catch {
-                onError(error.localizedDescription)
             }
         }
     }

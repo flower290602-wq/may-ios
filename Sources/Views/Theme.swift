@@ -24,12 +24,14 @@ struct PhotoThumbnailView: View {
     @State private var image: UIImage?
 
     var body: some View {
+        let activeImage = image ?? store.cachedThumbnail(for: job.id)
+
         Color.clear
             .aspectRatio(1, contentMode: .fit)
             .background(MayTheme.tileBg)
             .overlay {
-                if let image {
-                    Image(uiImage: image)
+                if let activeImage {
+                    Image(uiImage: activeImage)
                         .resizable()
                         .scaledToFill()
                 }
@@ -48,12 +50,10 @@ struct PhotoThumbnailView: View {
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .contentShape(Rectangle())
             .task(id: job.id) {
-                if let cached = store.cachedThumbnail(for: job.id) {
-                    image = cached
-                    return
-                }
-                if let loaded = await store.loadThumbnail(for: job) {
-                    image = loaded
+                if image == nil && store.cachedThumbnail(for: job.id) == nil {
+                    if let loaded = await store.loadThumbnail(for: job) {
+                        image = loaded
+                    }
                 }
             }
     }

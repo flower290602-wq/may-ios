@@ -3,6 +3,7 @@ import Foundation
 enum AppTab: String, CaseIterable, Hashable {
     case home
     case albums
+    case camera
     case queue
     case drive
 
@@ -10,6 +11,7 @@ enum AppTab: String, CaseIterable, Hashable {
         switch self {
         case .home: return "Thư viện"
         case .albums: return "Album"
+        case .camera: return ""
         case .queue: return "Tải lên"
         case .drive: return "Drive"
         }
@@ -19,6 +21,7 @@ enum AppTab: String, CaseIterable, Hashable {
         switch self {
         case .home: return "photo.on.rectangle.angled"
         case .albums: return "rectangle.stack"
+        case .camera: return ""
         case .queue: return "arrow.up.circle"
         case .drive: return "icloud"
         }
@@ -77,9 +80,18 @@ struct AppConfig: Codable, Equatable {
     var target: String = "auto"
     var googleClientID: String = ""
     var renewalReminderEnabled: Bool = false
+    var timemarkEnabled: Bool = true
+    var timemarkShowDateTime: Bool = true
+    var timemarkShowLocation: Bool = true
+    var timemarkUseCustomAddress: Bool = false
+    var timemarkCustomAddress: String = ""
+    var timemarkSavedAddresses: [String] = []
+    var timemarkFloor: String = ""
 
     enum CodingKeys: String, CodingKey {
         case albums, album, drives, target, googleClientID, renewalReminderEnabled
+        case timemarkEnabled, timemarkShowDateTime, timemarkShowLocation
+        case timemarkUseCustomAddress, timemarkCustomAddress, timemarkSavedAddresses, timemarkFloor
     }
 
     init() {}
@@ -92,6 +104,51 @@ struct AppConfig: Codable, Equatable {
         target = try c.decodeIfPresent(String.self, forKey: .target) ?? "auto"
         googleClientID = try c.decodeIfPresent(String.self, forKey: .googleClientID) ?? ""
         renewalReminderEnabled = try c.decodeIfPresent(Bool.self, forKey: .renewalReminderEnabled) ?? false
+        timemarkEnabled = try c.decodeIfPresent(Bool.self, forKey: .timemarkEnabled) ?? true
+        timemarkShowDateTime = try c.decodeIfPresent(Bool.self, forKey: .timemarkShowDateTime) ?? true
+        timemarkShowLocation = try c.decodeIfPresent(Bool.self, forKey: .timemarkShowLocation) ?? true
+        timemarkUseCustomAddress = try c.decodeIfPresent(Bool.self, forKey: .timemarkUseCustomAddress) ?? false
+        timemarkCustomAddress = try c.decodeIfPresent(String.self, forKey: .timemarkCustomAddress) ?? ""
+        timemarkSavedAddresses = try c.decodeIfPresent([String].self, forKey: .timemarkSavedAddresses) ?? []
+        timemarkFloor = try c.decodeIfPresent(String.self, forKey: .timemarkFloor) ?? ""
+    }
+}
+
+enum FloorPresets {
+    static let orderedSteps: [String] = {
+        var list = ["Hầm B3", "Hầm B2", "Hầm B1", "Trệt", "Lửng"]
+        list.append(contentsOf: (1...50).map { "Tầng \($0)" })
+        list.append(contentsOf: ["Sân thượng", "Mái"])
+        return list
+    }()
+
+    static let quickPicks: [String] = {
+        var list = ["Hầm B3", "Hầm B2", "Hầm B1", "Trệt", "Lửng"]
+        list.append(contentsOf: (1...30).map { "Tầng \($0)" })
+        list.append(contentsOf: ["Sân thượng", "Mái"])
+        return list
+    }()
+
+    static func step(_ current: String, delta: Int) -> String {
+        let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return delta >= 0 ? "Tầng 1" : "Hầm B1"
+        }
+        if let idx = orderedSteps.firstIndex(of: trimmed) {
+            let next = max(0, min(orderedSteps.count - 1, idx + delta))
+            return orderedSteps[next]
+        }
+        // Handle custom strings like "Tầng 5 - Khu A" by bumping the floor number cleanly if possible.
+        if trimmed.hasPrefix("Tầng ") {
+            let rest = trimmed.dropFirst(5)
+            let digits = rest.prefix(while: { $0.isNumber })
+            if let num = Int(digits) {
+                let suffix = String(rest.dropFirst(digits.count))
+                let nextNum = max(1, min(99, num + delta))
+                return "Tầng \(nextNum)\(suffix)"
+            }
+        }
+        return delta >= 0 ? "Tầng 1" : "Hầm B1"
     }
 }
 

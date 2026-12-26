@@ -5,7 +5,6 @@ struct LibraryView: View {
     @EnvironmentObject private var store: MayStore
 
     @State private var showPhotoPicker = false
-    @State private var showCamera = false
     @State private var showCreateAlbum = false
     @State private var showRenewalSheet = false
     @State private var lightbox: LightboxSelection?
@@ -60,17 +59,6 @@ struct LibraryView: View {
                 PhotoLibraryPicker { files in
                     store.importPickedFiles(files, album: store.config.album)
                 }
-            }
-            .fullScreenCover(isPresented: $showCamera) {
-                CameraCapturePicker(
-                    onCaptured: { file in
-                        store.importPickedFiles([file], album: store.config.album)
-                    },
-                    onError: { msg in
-                        store.notify(msg)
-                    }
-                )
-                .ignoresSafeArea()
             }
             .sheet(isPresented: $showCreateAlbum) {
                 CreateAlbumSheet()
@@ -130,13 +118,20 @@ struct LibraryView: View {
             }
 
             Button {
-                if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                    showCamera = true
-                } else {
-                    store.notify("Thiết bị không hỗ trợ máy ảnh.")
-                }
+                store.openCamera()
             } label: {
                 Label("Chụp ảnh", systemImage: "camera")
+            }
+
+            Divider()
+
+            Button {
+                store.setTimemarkEnabled(!store.config.timemarkEnabled)
+            } label: {
+                Label(
+                    "Dấu ngày giờ & vị trí",
+                    systemImage: store.config.timemarkEnabled ? "checkmark.circle.fill" : "circle"
+                )
             }
         } label: {
             Image(systemName: "plus")

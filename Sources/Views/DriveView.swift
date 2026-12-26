@@ -272,20 +272,45 @@ struct RenewalDetailView: View {
         }
     }
 
-    private func formatDate(_ date: Date) -> String {
+    private static let dateFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "vi_VN")
         f.dateStyle = .medium
         f.timeStyle = .short
-        return f.string(from: date)
+        return f
+    }()
+
+    private func formatDate(_ date: Date) -> String {
+        Self.dateFormatter.string(from: date)
     }
 }
 
 private struct AdvancedSettingsView: View {
     @EnvironmentObject private var store: MayStore
+    @State private var showTimemarkConfig = false
 
     var body: some View {
         List {
+            Section("Máy ảnh & Timemark") {
+                Toggle("Dấu ngày giờ & vị trí", isOn: Binding(
+                    get: { store.config.timemarkEnabled },
+                    set: { store.setTimemarkEnabled($0, silent: true) }
+                ))
+
+                Button {
+                    showTimemarkConfig = true
+                } label: {
+                    HStack {
+                        Text("Địa chỉ & số tầng")
+                            .foregroundColor(.primary)
+                        Spacer()
+                        Text(timemarkSummary)
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+            }
+
             Section("Google OAuth") {
                 Button {
                     store.showClientIDSheet = true
@@ -309,6 +334,21 @@ private struct AdvancedSettingsView: View {
         .listStyle(.insetGrouped)
         .navigationTitle("Cấu hình")
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showTimemarkConfig) {
+            TimemarkConfigSheet()
+        }
+    }
+
+    private var timemarkSummary: String {
+        var parts: [String] = []
+        let floor = store.config.timemarkFloor.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !floor.isEmpty { parts.append(floor) }
+        if store.config.timemarkUseCustomAddress && !store.config.timemarkCustomAddress.isEmpty {
+            parts.append(store.config.timemarkCustomAddress)
+        } else {
+            parts.append("GPS")
+        }
+        return parts.joined(separator: " · ")
     }
 }
 

@@ -212,19 +212,32 @@ struct LightboxView: View {
         .background(.ultraThinMaterial)
     }
 
+    private static let headerDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "vi_VN")
+        f.dateStyle = .medium
+        f.timeStyle = .short
+        return f
+    }()
+
     private var filmstrip: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 3) {
+                LazyHStack(spacing: 4) {
                     ForEach(items) { item in
                         let selected = item.id == currentId
                         Button {
                             currentId = item.id
                         } label: {
                             PhotoThumbnailView(job: item, cornerRadius: 3, showStatusMark: false)
-                                .frame(width: selected ? 34 : 26, height: 34)
-                                .opacity(selected ? 1.0 : 0.72)
-                                .padding(.horizontal, selected ? 4 : 0)
+                                .frame(width: 30, height: 34)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                        .stroke(selected ? Color.primary : Color.clear, lineWidth: 1.5)
+                                )
+                                .scaleEffect(selected ? 1.08 : 0.88)
+                                .opacity(selected ? 1.0 : 0.62)
+                                .animation(.easeOut(duration: 0.16), value: selected)
                         }
                         .buttonStyle(.plain)
                         .id(item.id)
@@ -232,9 +245,9 @@ struct LightboxView: View {
                 }
                 .padding(.horizontal, 16)
             }
-            .frame(height: 36)
+            .frame(height: 38)
             .onChange(of: currentId) { newId in
-                withAnimation(.easeOut(duration: 0.2)) {
+                withAnimation(.easeOut(duration: 0.18)) {
                     proxy.scrollTo(newId, anchor: .center)
                 }
             }
@@ -246,12 +259,7 @@ struct LightboxView: View {
 
     private func formattedDate(_ ms: TimeInterval) -> String {
         guard ms > 0 else { return "" }
-        let date = Date(timeIntervalSince1970: ms / 1000)
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "vi_VN")
-        f.dateStyle = .medium
-        f.timeStyle = .short
-        return f.string(from: date)
+        return Self.headerDateFormatter.string(from: Date(timeIntervalSince1970: ms / 1000))
     }
 }
 
@@ -296,9 +304,13 @@ private struct LightboxPhotoPage: View {
     @State private var loadError = false
 
     var body: some View {
+        let activeImage = displayImage
+            ?? store.cachedDisplayImage(for: job.id)
+            ?? store.cachedThumbnail(for: job.id)
+
         ZStack {
-            if let displayImage {
-                ZoomableImageView(image: displayImage, onSingleTap: onSingleTap)
+            if let activeImage {
+                ZoomableImageView(image: activeImage, onSingleTap: onSingleTap)
                     .ignoresSafeArea()
             } else if isLoading {
                 ProgressView()
@@ -311,7 +323,7 @@ private struct LightboxPhotoPage: View {
                     store.signIn(expected: acc)
                 }
                 .buttonStyle(.borderedProminent)
-            } else if loadError && displayImage == nil {
+            } else if loadError && activeImage == nil {
                 VStack(spacing: 8) {
                     Image(systemName: "photo")
                         .font(.largeTitle)

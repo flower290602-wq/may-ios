@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Network
 import SwiftUI
@@ -6,7 +7,12 @@ import UIKit
 @MainActor
 final class MayStore: ObservableObject {
     @Published var config: AppConfig
-    @Published var jobs: [PhotoJob]
+    @Published var jobs: [PhotoJob] {
+        didSet { rebuildJobIndexes() }
+    }
+    @Published private(set) var pendingJobs: [PhotoJob] = []
+    @Published private(set) var uploadedJobs: [PhotoJob] = []
+    @Published private(set) var jobsByAlbum: [String: [PhotoJob]] = [:]
     @Published var selectedTab: AppTab = .home
     @Published var activeUploadJobId: String? = nil
     @Published var importingStatus: String = ""
@@ -14,8 +20,12 @@ final class MayStore: ObservableObject {
     @Published var isOnline: Bool = true
     @Published var toastMessage: String? = nil
     @Published var showClientIDSheet: Bool = false
+    @Published var showCamera: Bool = false
     @Published var isRefreshingDrives: Bool = false
     @Published var provisioningInfo: ProvisioningInfo? = nil
+
+    private var cameraImportQueue: [(PickedMediaFile, String)] = []
+    private var isDrainingCameraQueue = false
 
     private let store = LocalStore.shared
     private let drive = GoogleDriveService.shared
@@ -54,9 +64,12 @@ final class MayStore: ObservableObject {
         }
         self.config = loadedConfig
         self.jobs = LocalStore.shared.loadJobs()
-        self.thumbCache.countLimit = 260
-        self.displayImageCache.countLimit = 24
+        self.thumbCache.countLimit = 240
+        self.thumbCache.totalCostLimit = 24 * 1024 * 1024
+        self.displayImageCache.countLimit = 18
+        self.displayImageCache.totalCostLimit = 64 * 1024 * 1024
         self.provisioningInfo = ProvisioningService.readEmbeddedProfile()
+        rebuildJobIndexes()
 
         startNetworkMonitoring()
         Task {
@@ -94,18 +107,189 @@ final class MayStore: ObservableObject {
         notify(granted ? "Sẽ nhắc trước khi hết hạn 24 giờ & 6 giờ." : "Hãy bật Thông báo cho Mây trong Cài đặt iPhone.")
     }
 
+    func openCamera(forAlbum album: String? = nil) {
+        if let album {
+            selectAlbum(album)
+        }
+        guard AVCaptureDevice.default(for: .video) != nil else {
+            notify("Thiết bị không hỗ trợ máy ảnh.")
+            return
+        }
+        showCamera = true
+    }
+
+    func setTimemarkEnabled(_ enabled: Bool, silent: Bool = false) {
+        config.timemarkEnabled = enabled
+        persistConfig()
+        if !silent {
+            notify(enabled ? "Đã bật dấu ngày giờ & vị trí khi chụp." : "Đã tắt dấu ngày giờ & vị trí.")
+        }
+    }
+
+    func setTimemarkShowDateTime(_ show: Bool) {
+        config.timemarkShowDateTime = show
+        persistConfig()
+    }
+
+    func setTimemarkShowLocation(_ show: Bool) {
+        config.timemarkShowLocation = show
+        persistConfig()
+    }
+
+    func setTimemarkUseCustomAddress(_ useCustom: Bool) {
+        config.timemarkUseCustomAddress = useCustom
+        persistConfig()
+    }
+
+    func setTimemarkCustomAddress(_ raw: String, remember: Bool = true) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        config.timemarkCustomAddress = trimmed
+        if !trimmed.isEmpty {
+            config.timemarkUseCustomAddress = true
+            if remember {
+                config.timemarkSavedAddresses.removeAll { $0.caseInsensitiveCompare(trimmed) == .orderedSame }
+                config.timemarkSavedAddresses.insert(trimmed, at: 0)
+                if config.timemarkSavedAddresses.count > 12 {
+                    config.timemarkSavedAddresses = Array(config.timemarkSavedAddresses.prefix(12))
+                }
+            }
+        }
+        persistConfig()
+    }
+
+    func removeSavedAddress(_ address: String) {
+        config.timemarkSavedAddresses.removeAll { $0 == address }
+        if config.timemarkCustomAddress == address {
+            config.timemarkCustomAddress = ""
+            config.timemarkUseCustomAddress = false
+        }
+        persistConfig()
+    }
+
+    func setTimemarkFloor(_ raw: String) {
+        config.timemarkFloor = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        persistConfig()
+    }
+
+    func stepTimemarkFloor(delta: Int) {
+        config.timemarkFloor = FloorPresets.step(config.timemarkFloor, delta: delta)
+        persistConfig()
+    }
+
+    /// Queues rapid shots from the built-in camera without blocking or dropping frames.
+    func enqueueCapturedFile(_ file: PickedMediaFile, album: String? = nil) {
+        let targetAlbum = album ?? config.album
+        cameraImportQueue.append((file, targetAlbum))
+        drainCameraQueueIfNeeded()
+    }
+
+    private func drainCameraQueueIfNeeded() {
+        guard !isDrainingCameraQueue else { return }
+        isDrainingCameraQueue = true
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.isDrainingCameraQueue = false
+                self.pump()
+            }
+            while !self.cameraImportQueue.isEmpty {
+                let (picked, targetAlbum) = self.cameraImportQueue.removeFirst()
+                let targetDrive = self.config.target
+                let sanitizedName = MediaService.sanitizeFilename(
+                    picked.suggestedName,
+                    fallbackExt: MediaService.preferredExtension(for: picked.mimeType)
+                )
+                guard let mimeType = MediaService.resolveMimeType(filename: sanitizedName, fallback: picked.mimeType) else {
+                    try? FileManager.default.removeItem(at: picked.tempURL)
+                    continue
+                }
+                do {
+                    let result = try await Task.detached(priority: .userInitiated) {
+                        let (hash, size) = try MediaService.hashAndSize(of: picked.tempURL)
+                        let thumbData = MediaService.makeThumbnailData(from: picked.tempURL)
+                        let displayData = MediaService.makeDisplayData(from: picked.tempURL)
+                        return (hash, size, thumbData, displayData)
+                    }.value
+
+                    let hash = result.0
+                    let size = result.1
+                    guard size > 0 else {
+                        try? FileManager.default.removeItem(at: picked.tempURL)
+                        continue
+                    }
+
+                    let jobId = "\(hash)@\(targetAlbum)@\(targetDrive)"
+                    if self.jobs.contains(where: { $0.id == jobId }) {
+                        try? FileManager.default.removeItem(at: picked.tempURL)
+                        continue
+                    }
+
+                    _ = try self.store.storePendingFile(from: picked.tempURL, for: jobId)
+                    if let thumbData = result.2 {
+                        self.store.saveThumbnailData(thumbData, for: jobId)
+                        let decodedThumb = await Task.detached(priority: .utility) {
+                            MediaService.decodeForDisplay(data: thumbData)
+                        }.value
+                        if let img = decodedThumb {
+                            self.thumbCache.setObject(img, forKey: jobId as NSString, cost: MediaService.imageByteCost(img))
+                        }
+                    }
+                    if let displayData = result.3 {
+                        self.store.saveDisplayData(displayData, for: jobId)
+                    }
+
+                    let newJob = PhotoJob(
+                        id: jobId,
+                        name: sanitizedName,
+                        type: mimeType,
+                        hash: hash,
+                        album: targetAlbum,
+                        target: targetDrive,
+                        route: nil,
+                        created: Date().timeIntervalSince1970 * 1000,
+                        size: size,
+                        file: nil,
+                        folder: nil,
+                        label: nil,
+                        remoteId: nil,
+                        remoteFolder: nil,
+                        error: "",
+                        issue: ""
+                    )
+
+                    self.jobs.insert(newJob, at: 0)
+                    self.persistJobs()
+                    self.pump()
+                } catch {
+                    try? FileManager.default.removeItem(at: picked.tempURL)
+                }
+            }
+        }
+    }
+
+    private func rebuildJobIndexes() {
+        var pending: [PhotoJob] = []
+        var uploaded: [PhotoJob] = []
+        var byAlbum: [String: [PhotoJob]] = [:]
+        pending.reserveCapacity(16)
+        uploaded.reserveCapacity(jobs.count)
+        for job in jobs {
+            if job.isUploaded {
+                uploaded.append(job)
+            } else {
+                pending.append(job)
+            }
+            byAlbum[job.album, default: []].append(job)
+        }
+        pendingJobs = pending
+        uploadedJobs = uploaded
+        jobsByAlbum = byAlbum
+    }
+
     var effectiveClientID: String {
         let manual = config.googleClientID.trimmingCharacters(in: .whitespacesAndNewlines)
         if !manual.isEmpty { return manual }
         return auth.bundledClientID()
-    }
-
-    var pendingJobs: [PhotoJob] {
-        jobs.filter { !$0.isUploaded }
-    }
-
-    var uploadedJobs: [PhotoJob] {
-        jobs.filter { $0.isUploaded }
     }
 
     var hasAnySignedInDrive: Bool {
@@ -138,7 +322,7 @@ final class MayStore: ObservableObject {
 
     func jobs(in album: String?) -> [PhotoJob] {
         guard let album, !album.isEmpty else { return jobs }
-        return jobs.filter { $0.album == album }
+        return jobsByAlbum[album] ?? []
     }
 
     func notify(_ message: String) {
@@ -512,8 +696,11 @@ final class MayStore: ObservableObject {
                     _ = try store.storePendingFile(from: picked.tempURL, for: jobId)
                     if let thumbData {
                         store.saveThumbnailData(thumbData, for: jobId)
-                        if let img = UIImage(data: thumbData) {
-                            thumbCache.setObject(img, forKey: jobId as NSString)
+                        let decodedThumb = await Task.detached(priority: .utility) {
+                            MediaService.decodeForDisplay(data: thumbData)
+                        }.value
+                        if let img = decodedThumb {
+                            thumbCache.setObject(img, forKey: jobId as NSString, cost: MediaService.imageByteCost(img))
                         }
                     }
                     if let displayData {
@@ -540,7 +727,9 @@ final class MayStore: ObservableObject {
                     )
 
                     jobs.insert(newJob, at: 0)
-                    persistJobs()
+                    if count == 1 || count % 5 == 0 || count == total {
+                        persistJobs()
+                    }
                     pump()
                 } catch {
                     try? FileManager.default.removeItem(at: picked.tempURL)
@@ -893,7 +1082,7 @@ final class MayStore: ObservableObject {
                         storeRef.saveDisplayData(disp, for: jobId)
                     }
                     if let img = decoded.0 {
-                        self.displayImageCache.setObject(img, forKey: jobId as NSString)
+                        self.displayImageCache.setObject(img, forKey: jobId as NSString, cost: MediaService.imageByteCost(img))
                         return img
                     }
                 }
@@ -905,7 +1094,7 @@ final class MayStore: ObservableObject {
                 return MediaService.decodeForDisplay(data: data)
             }.value
             if let diskImage {
-                self.displayImageCache.setObject(diskImage, forKey: jobId as NSString)
+                self.displayImageCache.setObject(diskImage, forKey: jobId as NSString, cost: MediaService.imageByteCost(diskImage))
                 return diskImage
             }
 
@@ -925,14 +1114,17 @@ final class MayStore: ObservableObject {
             }
             if let thumb = decoded.2 {
                 storeRef.saveThumbnailData(thumb, for: jobId)
-                if let thumbImg = UIImage(data: thumb) {
-                    self.thumbCache.setObject(thumbImg, forKey: jobId as NSString)
+                let decodedThumb = await Task.detached(priority: .utility) {
+                    MediaService.decodeForDisplay(data: thumb)
+                }.value
+                if let thumbImg = decodedThumb {
+                    self.thumbCache.setObject(thumbImg, forKey: jobId as NSString, cost: MediaService.imageByteCost(thumbImg))
                 }
             }
             guard let img = decoded.0 else {
                 throw MayError(.file, "Không thể hiển thị định dạng ảnh này.")
             }
-            self.displayImageCache.setObject(img, forKey: jobId as NSString)
+            self.displayImageCache.setObject(img, forKey: jobId as NSString, cost: MediaService.imageByteCost(img))
             return img
         }
 
@@ -962,51 +1154,62 @@ final class MayStore: ObservableObject {
             return await existingTask.value
         }
 
+        let jobId = job.id
+        let isUploaded = job.isUploaded
+        let storeRef = self.store
+
         let task = Task<UIImage?, Never> { [weak self] in
             guard let self else { return nil }
-            if let diskData = self.store.loadThumbnailData(for: job.id),
-               let img = UIImage(data: diskData) {
-                self.thumbCache.setObject(img, forKey: job.id as NSString)
-                return img
+
+            // 1. Read & decompress thumbnail completely off the main thread!
+            let diskImage: UIImage? = await Task.detached(priority: .userInitiated) {
+                guard let diskData = storeRef.loadThumbnailData(for: jobId) else { return nil }
+                return MediaService.decodeForDisplay(data: diskData)
+            }.value
+            if let diskImage {
+                self.thumbCache.setObject(diskImage, forKey: jobId as NSString, cost: MediaService.imageByteCost(diskImage))
+                return diskImage
             }
 
-            if !job.isUploaded {
-                let pendingURL = self.store.pendingFileURL(for: job.id)
-                let thumbData = await Task.detached(priority: .utility) {
-                    MediaService.makeThumbnailData(from: pendingURL)
+            if !isUploaded {
+                let pendingURL = storeRef.pendingFileURL(for: jobId)
+                let generated: (Data?, UIImage?) = await Task.detached(priority: .utility) {
+                    guard let thumbData = MediaService.makeThumbnailData(from: pendingURL) else { return (nil, nil) }
+                    return (thumbData, MediaService.decodeForDisplay(data: thumbData))
                 }.value
-                if let thumbData, let img = UIImage(data: thumbData) {
-                    self.store.saveThumbnailData(thumbData, for: job.id)
-                    self.thumbCache.setObject(img, forKey: job.id as NSString)
+                if let thumbData = generated.0, let img = generated.1 {
+                    storeRef.saveThumbnailData(thumbData, for: jobId)
+                    self.thumbCache.setObject(img, forKey: jobId as NSString, cost: MediaService.imageByteCost(img))
                     return img
                 }
                 return nil
             }
 
-            // Uploaded photo without a local thumbnail yet: fetch original from Drive, save BOTH thumb & Retina display copy.
+            // 2. Uploaded photo without a local thumbnail yet: fetch original from Drive, save BOTH thumb & Retina copy.
             guard let data = try? await self.fetchOriginalData(for: job, cacheForViewing: false) else {
                 return nil
             }
-            let generated: (Data?, Data?) = await Task.detached(priority: .utility) {
+            let generated: (Data?, Data?, UIImage?) = await Task.detached(priority: .utility) {
                 let thumb = MediaService.makeThumbnailData(from: data)
                 let disp = MediaService.makeDisplayData(from: data)
-                return (thumb, disp)
+                let img = thumb.flatMap { MediaService.decodeForDisplay(data: $0) }
+                return (thumb, disp, img)
             }.value
-            guard let thumbData = generated.0, let img = UIImage(data: thumbData) else { return nil }
+            guard let thumbData = generated.0, let img = generated.2 else { return nil }
 
-            if self.jobs.contains(where: { $0.id == job.id }) && self.account(id: job.route) != nil {
-                self.store.saveThumbnailData(thumbData, for: job.id)
+            if self.jobs.contains(where: { $0.id == jobId }) && self.account(id: job.route) != nil {
+                storeRef.saveThumbnailData(thumbData, for: jobId)
                 if let disp = generated.1 {
-                    self.store.saveDisplayData(disp, for: job.id)
+                    storeRef.saveDisplayData(disp, for: jobId)
                 }
             }
-            self.thumbCache.setObject(img, forKey: job.id as NSString)
+            self.thumbCache.setObject(img, forKey: jobId as NSString, cost: MediaService.imageByteCost(img))
             return img
         }
 
-        loadingThumbs[job.id] = task
+        loadingThumbs[jobId] = task
         let image = await task.value
-        loadingThumbs.removeValue(forKey: job.id)
+        loadingThumbs.removeValue(forKey: jobId)
         return image
     }
 

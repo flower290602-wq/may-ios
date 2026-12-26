@@ -5,6 +5,8 @@ final class LocalStore: @unchecked Sendable {
     static let shared = LocalStore()
 
     private let fm = FileManager.default
+    private let ioQueue = DispatchQueue(label: "com.may.localstore.io", qos: .utility)
+    private var displayWriteCount = 0
     let baseDirectory: URL
     let pendingDirectory: URL
     let thumbnailsDirectory: URL
@@ -54,8 +56,11 @@ final class LocalStore: @unchecked Sendable {
     }
 
     func saveConfig(_ config: AppConfig) {
-        guard let data = try? JSONEncoder().encode(config) else { return }
-        try? data.write(to: configURL, options: .atomic)
+        let url = configURL
+        ioQueue.async {
+            guard let data = try? JSONEncoder().encode(config) else { return }
+            try? data.write(to: url, options: .atomic)
+        }
     }
 
     func loadJobs() -> [PhotoJob] {
@@ -67,8 +72,11 @@ final class LocalStore: @unchecked Sendable {
     }
 
     func saveJobs(_ jobs: [PhotoJob]) {
-        guard let data = try? JSONEncoder().encode(jobs) else { return }
-        try? data.write(to: jobsURL, options: .atomic)
+        let url = jobsURL
+        ioQueue.async {
+            guard let data = try? JSONEncoder().encode(jobs) else { return }
+            try? data.write(to: url, options: .atomic)
+        }
     }
 
     func fileKey(for jobId: String) -> String {
@@ -127,14 +135,19 @@ final class LocalStore: @unchecked Sendable {
 
     func saveDisplayData(_ data: Data, for jobId: String) {
         let url = displayImageURL(for: jobId)
-        try? data.write(to: url, options: .atomic)
-        trimDisplayCacheIfNeeded(maxBytes: 250 * 1024 * 1024)
+        ioQueue.async { [weak self] in
+            try? data.write(to: url, options: .atomic)
+            guard let self else { return }
+            self.displayWriteCount += 1
+            if self.displayWriteCount % 10 == 0 {
+                self.trimDisplayCacheIfNeeded(maxBytes: 250 * 1024 * 1024)
+            }
+        }
     }
 
     func loadDisplayData(for jobId: String) -> Data? {
         let url = displayImageURL(for: jobId)
         guard fm.fileExists(atPath: url.path) else { return nil }
-        try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)
         return try? Data(contentsOf: url)
     }
 
