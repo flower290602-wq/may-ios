@@ -88,7 +88,7 @@ struct LibraryView: View {
                         if let info = store.provisioningInfo, info.shouldShowBanner {
                             renewalWarningPill(info)
                         }
-                        if !store.importingStatus.isEmpty || store.activeUploadJobId != nil {
+                        if !store.activeActivityText.isEmpty {
                             activePill
                         }
                     }
@@ -139,9 +139,14 @@ struct LibraryView: View {
                 }
             }
             .sheet(isPresented: $showPhotoPicker) {
-                PhotoLibraryPicker { files in
-                    store.importPickedFiles(files, album: store.config.album)
-                }
+                PhotoLibraryPicker(
+                    onProgress: { status in
+                        store.setPickingStatus(status)
+                    },
+                    onPicked: { files, failed in
+                        store.handlePickedResult(files, failedCount: failed, album: store.config.album)
+                    }
+                )
             }
             .sheet(isPresented: $showCreateAlbum) {
                 CreateAlbumSheet()
@@ -314,8 +319,8 @@ struct LibraryView: View {
             HStack(spacing: 8) {
                 ProgressView()
                     .controlSize(.small)
-                Text(store.importingStatus.isEmpty ? "Đang tải lên · còn \(store.pendingJobs.count)" : store.importingStatus)
-                    .font(.caption.weight(.medium))
+                Text(store.activeActivityText)
+                    .font(.caption.weight(.medium).monospacedDigit())
                     .foregroundColor(.primary)
             }
             .padding(.horizontal, 14)

@@ -4,10 +4,11 @@ import UIKit
 import UniformTypeIdentifiers
 
 struct PhotoLibraryPicker: UIViewControllerRepresentable {
-    var onPicked: ([PickedMediaFile]) -> Void
+    var onProgress: ((String) -> Void)? = nil
+    var onPicked: ([PickedMediaFile], Int) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onPicked: onPicked)
+        Coordinator(onProgress: onProgress, onPicked: onPicked)
     }
 
     func makeUIViewController(context: Context) -> PHPickerViewController {
@@ -23,12 +24,15 @@ struct PhotoLibraryPicker: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: PHPickerViewController, context: Context) {}
 
     final class Coordinator: NSObject, PHPickerViewControllerDelegate {
-        private let onPicked: ([PickedMediaFile]) -> Void
+        private let onProgress: ((String) -> Void)?
+        private let onPicked: ([PickedMediaFile], Int) -> Void
+
+        // Prefer iPhone's native QuickTime (.mov) / generic movie BEFORE mp4 to avoid slow iOS transcoding!
         private static let preferredVideoTypeIds = [
-            "public.mpeg-4",
             "com.apple.quicktime-movie",
-            "com.apple.m4v-video",
-            UTType.movie.identifier
+            UTType.movie.identifier,
+            "public.mpeg-4",
+            "com.apple.m4v-video"
         ]
         private static let preferredImageTypeIds = [
             "public.heic",
@@ -42,7 +46,8 @@ struct PhotoLibraryPicker: UIViewControllerRepresentable {
             UTType.image.identifier
         ]
 
-        init(onPicked: @escaping ([PickedMediaFile]) -> Void) {
+        init(onProgress: ((String) -> Void)?, onPicked: @escaping ([PickedMediaFile], Int) -> Void) {
+            self.onProgress = onProgress
             self.onPicked = onPicked
         }
 
@@ -50,63 +55,144 @@ struct PhotoLibraryPicker: UIViewControllerRepresentable {
             picker.dismiss(animated: true)
             guard !results.isEmpty else { return }
 
+            let total = results.count
+            DispatchQueue.main.async {
+                self.onProgress?(total == 1 ? "Đang lấy từ Thư viện…" : "Đang lấy \(total) mục từ Thư viện…")
+            }
+
             let group = DispatchGroup()
             let syncQueue = DispatchQueue(label: "com.may.phpicker.collect")
             var collected: [(Int, PickedMediaFile)] = []
+            var failedCount = 0
+            var progresses: [Progress] = []
 
             for (index, result) in results.enumerated() {
                 let provider = result.itemProvider
+                let isVideoItem = provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier)
+                    || provider.hasItemConformingToTypeIdentifier("com.apple.quicktime-movie")
+                    || provider.hasItemConformingToTypeIdentifier("public.mpeg-4")
+
                 let chosenType: String?
-                if provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier) {
+                if isVideoItem {
                     chosenType = Self.preferredVideoTypeIds.first(where: { provider.hasItemConformingToTypeIdentifier($0) })
                         ?? UTType.movie.identifier
                 } else {
                     chosenType = Self.preferredImageTypeIds.first(where: { provider.hasItemConformingToTypeIdentifier($0) })
                 }
-                guard let chosenType, provider.hasItemConformingToTypeIdentifier(chosenType) else { continue }
-                let isVideoType = (chosenType == UTType.movie.identifier || Self.preferredVideoTypeIds.contains(chosenType))
+
+                guard let primaryType = chosenType else {
+                    syncQueue.sync { failedCount += 1 }
+                    continue
+                }
 
                 group.enter()
-                provider.loadFileRepresentation(forTypeIdentifier: chosenType) { tempURL, _ in
-                    defer { group.leave() }
-                    guard let tempURL else { return }
-
-                    let fallbackMime = MediaService.mimeType(for: chosenType) ?? (isVideoType ? "video/mp4" : "image/jpeg")
-                    let ext = tempURL.pathExtension.isEmpty
-                        ? MediaService.preferredExtension(for: fallbackMime)
-                        : tempURL.pathExtension.lowercased()
-                    let copiedURL = FileManager.default.temporaryDirectory
-                        .appendingPathComponent("may_pick_\(UUID().uuidString).\(ext)")
-
-                    do {
-                        try FileManager.default.copyItem(at: tempURL, to: copiedURL)
-                    } catch {
-                        return
-                    }
-
-                    let suggestedBase = provider.suggestedName ?? tempURL.deletingPathExtension().lastPathComponent
-                    let fullName: String
-                    if (suggestedBase as NSString).pathExtension.isEmpty {
-                        fullName = "\(suggestedBase).\(ext)"
-                    } else {
-                        fullName = suggestedBase
-                    }
-                    let mime = MediaService.resolveMimeType(
-                        filename: fullName,
-                        fallback: fallbackMime
-                    ) ?? fallbackMime
-
-                    let picked = PickedMediaFile(tempURL: copiedURL, suggestedName: fullName, mimeType: mime)
+                let prog = loadItem(
+                    provider: provider,
+                    primaryType: primaryType,
+                    isVideo: isVideoItem
+                ) { picked in
                     syncQueue.sync {
-                        collected.append((index, picked))
+                        if let picked {
+                            collected.append((index, picked))
+                        } else {
+                            failedCount += 1
+                        }
                     }
+                    group.leave()
+                }
+                if let prog {
+                    syncQueue.sync { progresses.append(prog) }
+                }
+            }
+
+            // Poll NSProgress smoothly on main run loop to display real extraction/iCloud download percentage.
+            let progressTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                let (avgFraction, doneCount) = syncQueue.sync { () -> (Double, Int) in
+                    let done = collected.count + failedCount
+                    guard !progresses.isEmpty else { return (0, done) }
+                    let sum = progresses.reduce(0.0) { $0 + max(0, min(1, $1.fractionCompleted)) }
+                    return (sum / Double(progresses.count), done)
+                }
+                let pct = Int(round(avgFraction * 100))
+                if pct > 0 && pct < 100 {
+                    self.onProgress?("Đang lấy từ Thư viện · \(pct)%")
+                } else if total > 1 {
+                    self.onProgress?("Đang lấy \(min(total, doneCount + 1)) / \(total)…")
+                } else {
+                    self.onProgress?("Đang lấy từ Thư viện…")
                 }
             }
 
             group.notify(queue: .main) {
-                let ordered = collected.sorted { $0.0 < $1.0 }.map { $0.1 }
-                self.onPicked(ordered)
+                progressTimer.invalidate()
+                self.onProgress?("")
+                let (ordered, failed) = syncQueue.sync {
+                    (collected.sorted { $0.0 < $1.0 }.map { $0.1 }, failedCount)
+                }
+                self.onPicked(ordered, failed)
             }
+        }
+
+        private func loadItem(
+            provider: NSItemProvider,
+            primaryType: String,
+            isVideo: Bool,
+            completion: @escaping (PickedMediaFile?) -> Void
+        ) -> Progress? {
+            provider.loadFileRepresentation(forTypeIdentifier: primaryType) { tempURL, _ in
+                if let tempURL, let copied = Self.copyPickedFile(tempURL: tempURL, provider: provider, typeId: primaryType, isVideo: isVideo) {
+                    completion(copied)
+                    return
+                }
+                // Fallback to generic UTType.movie / UTType.image if specific UTI failed.
+                let fallbackType = isVideo ? UTType.movie.identifier : UTType.image.identifier
+                if fallbackType != primaryType && provider.hasItemConformingToTypeIdentifier(fallbackType) {
+                    _ = provider.loadFileRepresentation(forTypeIdentifier: fallbackType) { fallbackURL, _ in
+                        if let fallbackURL, let copied = Self.copyPickedFile(tempURL: fallbackURL, provider: provider, typeId: fallbackType, isVideo: isVideo) {
+                            completion(copied)
+                        } else {
+                            completion(nil)
+                        }
+                    }
+                } else {
+                    completion(nil)
+                }
+            }
+        }
+
+        private static func copyPickedFile(
+            tempURL: URL,
+            provider: NSItemProvider,
+            typeId: String,
+            isVideo: Bool
+        ) -> PickedMediaFile? {
+            let fallbackMime = MediaService.mimeType(for: typeId) ?? (isVideo ? "video/quicktime" : "image/jpeg")
+            let ext = tempURL.pathExtension.isEmpty
+                ? MediaService.preferredExtension(for: fallbackMime)
+                : tempURL.pathExtension.lowercased()
+            let copiedURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("may_pick_\(UUID().uuidString).\(ext)")
+
+            do {
+                try FileManager.default.copyItem(at: tempURL, to: copiedURL)
+            } catch {
+                return nil
+            }
+
+            let suggestedBase = provider.suggestedName ?? tempURL.deletingPathExtension().lastPathComponent
+            let fullName: String
+            if (suggestedBase as NSString).pathExtension.isEmpty {
+                fullName = "\(suggestedBase).\(ext)"
+            } else {
+                fullName = suggestedBase
+            }
+            let mime = MediaService.resolveMimeType(
+                filename: fullName,
+                fallback: fallbackMime
+            ) ?? fallbackMime
+
+            return PickedMediaFile(tempURL: copiedURL, suggestedName: fullName, mimeType: mime)
         }
     }
 }

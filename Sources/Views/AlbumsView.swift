@@ -189,6 +189,24 @@ struct AlbumDetailView: View {
                 )
                 .padding(.bottom, 16)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if !store.activeActivityText.isEmpty {
+                Button {
+                    store.selectedTab = .queue
+                } label: {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(store.activeActivityText)
+                            .font(.caption.weight(.medium).monospacedDigit())
+                            .foregroundColor(.primary)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .shadow(color: Color.black.opacity(0.1), radius: 8, y: 2)
+                }
+                .buttonStyle(.plain)
+                .padding(.bottom, 14)
             }
         }
         .navigationTitle(albumName)
@@ -269,9 +287,14 @@ struct AlbumDetailView: View {
             store.selectAlbum(albumName)
         }
         .sheet(isPresented: $showPhotoPicker) {
-            PhotoLibraryPicker { files in
-                store.importPickedFiles(files, album: albumName)
-            }
+            PhotoLibraryPicker(
+                onProgress: { status in
+                    store.setPickingStatus(status)
+                },
+                onPicked: { files, failed in
+                    store.handlePickedResult(files, failedCount: failed, album: albumName)
+                }
+            )
         }
         .fullScreenCover(item: $lightbox) { selection in
             LightboxView(selection: selection)

@@ -81,6 +81,24 @@ private struct DriveGenerateIdsResponse: Decodable {
     let ids: [String]?
 }
 
+private final class UploadProgressDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let onProgress: @Sendable (Int64, Int64) -> Void
+
+    init(onProgress: @escaping @Sendable (Int64, Int64) -> Void) {
+        self.onProgress = onProgress
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didSendBodyData bytesSent: Int64,
+        totalBytesSent: Int64,
+        totalBytesExpectedToSend: Int64
+    ) {
+        onProgress(totalBytesSent, totalBytesExpectedToSend)
+    }
+}
+
 actor GoogleDriveService {
     static let shared = GoogleDriveService()
 
@@ -260,14 +278,15 @@ actor GoogleDriveService {
         clientID: String,
         url: URL,
         mimeType: String,
-        fileURL: URL
+        fileURL: URL,
+        onProgress: (@Sendable (Int64, Int64) -> Void)?
     ) async throws -> (Data, HTTPURLResponse) {
         do {
             let grant = try await freshGrant(for: account, clientID: clientID)
-            return try await googleUploadFile(grant: grant, url: url, mimeType: mimeType, fileURL: fileURL)
+            return try await googleUploadFile(grant: grant, url: url, mimeType: mimeType, fileURL: fileURL, onProgress: onProgress)
         } catch let err as MayError where err.code == .auth && account.remembered {
             let grant = try await renew(accountId: account.id, clientID: clientID)
-            return try await googleUploadFile(grant: grant, url: url, mimeType: mimeType, fileURL: fileURL)
+            return try await googleUploadFile(grant: grant, url: url, mimeType: mimeType, fileURL: fileURL, onProgress: onProgress)
         }
     }
 
@@ -307,7 +326,8 @@ actor GoogleDriveService {
         grant: AccessGrant,
         url: URL,
         mimeType: String,
-        fileURL: URL
+        fileURL: URL,
+        onProgress: (@Sendable (Int64, Int64) -> Void)?
     ) async throws -> (Data, HTTPURLResponse) {
         var request = URLRequest(url: url)
         request.httpMethod = "PUT"
@@ -315,9 +335,10 @@ actor GoogleDriveService {
         request.setValue("Bearer \(grant.token)", forHTTPHeaderField: "Authorization")
         request.setValue(mimeType, forHTTPHeaderField: "Content-Type")
 
+        let delegate = onProgress.map { UploadProgressDelegate(onProgress: $0) }
         let (data, response): (Data, URLResponse)
         do {
-            (data, response) = try await session.upload(for: request, fromFile: fileURL)
+            (data, response) = try await session.upload(for: request, fromFile: fileURL, delegate: delegate)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -462,7 +483,8 @@ actor GoogleDriveService {
         clientID: String,
         job: PhotoJob,
         fileURL: URL,
-        onRemoteAllocated: @Sendable (String, String) async -> Void
+        onRemoteAllocated: @Sendable (String, String) async -> Void,
+        onProgress: (@Sendable (Int64, Int64) -> Void)? = nil
     ) async throws -> DriveUploadReceipt {
         // 1. Recover from lost upload acknowledgement before creating another file.
         if let remoteId = job.remoteId, !remoteId.isEmpty,
@@ -537,7 +559,8 @@ actor GoogleDriveService {
             clientID: clientID,
             url: uploadURL,
             mimeType: job.type,
-            fileURL: fileURL
+            fileURL: fileURL,
+            onProgress: onProgress
         )
         let uploaded = try JSONDecoder().decode(DriveFileMetadata.self, from: resultData)
         guard uploaded.id == remoteId else {

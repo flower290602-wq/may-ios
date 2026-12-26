@@ -18,7 +18,7 @@ struct QueueView: View {
     var body: some View {
         NavigationStack {
             Group {
-                if waiting.isEmpty && saved.isEmpty {
+                if waiting.isEmpty && saved.isEmpty && store.pickingStatus.isEmpty && store.importingStatus.isEmpty {
                     VStack(spacing: 10) {
                         Image(systemName: "checkmark.icloud")
                             .font(.system(size: 44, weight: .light))
@@ -31,6 +31,15 @@ struct QueueView: View {
                     .background(Color(.systemGroupedBackground))
                 } else {
                     List {
+                        if !store.pickingStatus.isEmpty || !store.importingStatus.isEmpty {
+                            Section {
+                                HStack(spacing: 10) {
+                                    ProgressView().controlSize(.small)
+                                    Text(!store.pickingStatus.isEmpty ? store.pickingStatus : store.importingStatus)
+                                        .font(.subheadline.weight(.medium).monospacedDigit())
+                                }
+                            }
+                        }
                         if !waiting.isEmpty && !store.hasAnySignedInDrive {
                             Section {
                                 Button {
@@ -173,6 +182,16 @@ struct QueueView: View {
                         .font(.caption)
                         .foregroundColor(MayTheme.danger)
                         .lineLimit(1)
+                } else if store.activeUploadJobId == job.id {
+                    let pct = Int(round(store.activeUploadProgress * 100))
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(pct > 0 ? "Đang tải lên · \(pct)% (\(MayConstants.formatBytes(job.size)))" : "Đang tải lên · \(MayConstants.formatBytes(job.size))")
+                            .font(.caption.monospacedDigit())
+                            .foregroundColor(MayTheme.accent)
+                            .lineLimit(1)
+                        ProgressView(value: max(0.02, store.activeUploadProgress))
+                            .tint(MayTheme.accent)
+                    }
                 } else {
                     Text("\(job.album) · \(MayConstants.formatBytes(job.size))")
                         .font(.caption)

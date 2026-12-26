@@ -15,6 +15,8 @@ final class MayStore: ObservableObject {
     @Published private(set) var jobsByAlbum: [String: [PhotoJob]] = [:]
     @Published var selectedTab: AppTab = .home
     @Published var activeUploadJobId: String? = nil
+    @Published var activeUploadProgress: Double = 0
+    @Published var pickingStatus: String = ""
     @Published var importingStatus: String = ""
     @Published var paused: Bool = false
     @Published var isOnline: Bool = true
@@ -668,7 +670,35 @@ final class MayStore: ObservableObject {
 
     // MARK: - Import & Queue
 
-    func importPickedFiles(_ files: [PickedMediaFile], album: String? = nil) {
+    var activeActivityText: String {
+        if !pickingStatus.isEmpty { return pickingStatus }
+        if !importingStatus.isEmpty { return importingStatus }
+        if activeUploadJobId != nil {
+            let pct = Int(round(activeUploadProgress * 100))
+            if pct > 0 && pct < 100 {
+                return "Đang tải lên · \(pct)%"
+            }
+            return "Đang tải lên · còn \(pendingJobs.count)"
+        }
+        return ""
+    }
+
+    func setPickingStatus(_ status: String) {
+        pickingStatus = status
+    }
+
+    func handlePickedResult(_ files: [PickedMediaFile], failedCount: Int, album: String? = nil) {
+        pickingStatus = ""
+        if files.isEmpty {
+            if failedCount > 0 {
+                notify("Không đọc được video/ảnh từ Thư viện (nếu đang lưu trên iCloud hãy kiểm tra mạng).")
+            }
+            return
+        }
+        importPickedFiles(files, album: album, preFailedCount: failedCount)
+    }
+
+    func importPickedFiles(_ files: [PickedMediaFile], album: String? = nil, preFailedCount: Int = 0) {
         guard !files.isEmpty else { return }
         guard importingStatus.isEmpty else {
             notify("Chờ nhận hết đợt ảnh hiện tại.")
@@ -683,7 +713,7 @@ final class MayStore: ObservableObject {
 
         Task {
             var count = 0
-            var skipped = 0
+            var skipped = preFailedCount
             let total = files.count
 
             defer {
@@ -1038,6 +1068,7 @@ final class MayStore: ObservableObject {
                     break
                 }
                 self.activeUploadJobId = nextJob.id
+                self.activeUploadProgress = 0
                 do {
                     try await self.uploadJob(nextJob, clientID: clientID, fullAccounts: [])
                 } catch let err as MayError {
@@ -1046,6 +1077,7 @@ final class MayStore: ObservableObject {
                     self.markJobError(jobId: nextJob.id, code: "drive", message: MayError.defaultMessage(for: .drive))
                 }
                 self.activeUploadJobId = nil
+                self.activeUploadProgress = 0
                 await self.refreshSignedInCache()
             }
         }
@@ -1112,15 +1144,27 @@ final class MayStore: ObservableObject {
                     account: acc,
                     clientID: clientID,
                     job: jobSnapshot,
-                    fileURL: fileURL
-                ) { [weak self] remoteId, remoteFolder in
-                    await MainActor.run {
-                        guard let self, let idx = self.jobs.firstIndex(where: { $0.id == currentJobId }) else { return }
-                        self.jobs[idx].remoteId = remoteId
-                        self.jobs[idx].remoteFolder = remoteFolder
-                        self.persistJobs()
+                    fileURL: fileURL,
+                    onRemoteAllocated: { [weak self] remoteId, remoteFolder in
+                        await MainActor.run {
+                            guard let self, let idx = self.jobs.firstIndex(where: { $0.id == currentJobId }) else { return }
+                            self.jobs[idx].remoteId = remoteId
+                            self.jobs[idx].remoteFolder = remoteFolder
+                            self.persistJobs()
+                        }
+                    },
+                    onProgress: { [weak self] sent, expected in
+                        let denom = expected > 0 ? expected : jobSnapshot.size
+                        guard denom > 0 else { return }
+                        let fraction = min(1.0, max(0.0, Double(sent) / Double(denom)))
+                        Task { @MainActor [weak self] in
+                            guard let self, self.activeUploadJobId == currentJobId else { return }
+                            if abs(fraction - self.activeUploadProgress) >= 0.02 || fraction >= 0.99 {
+                                self.activeUploadProgress = fraction
+                            }
+                        }
                     }
-                }
+                )
             } catch let err as MayError {
                 if err.status == 404 {
                     await drive.clearFolders()
