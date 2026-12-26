@@ -3,7 +3,12 @@ import Combine
 import SwiftUI
 import UIKit
 
-// MARK: - Orientation Helpers
+// MARK: - Capture Mode & Orientation Helpers
+
+enum CameraCaptureMode: String, CaseIterable {
+    case photo = "ẢNH"
+    case video = "VIDEO"
+}
 
 private func videoOrientation(for deviceOrientation: UIDeviceOrientation) -> AVCaptureVideoOrientation? {
     switch deviceOrientation {
@@ -20,7 +25,7 @@ private func videoOrientation(for deviceOrientation: UIDeviceOrientation) -> AVC
     }
 }
 
-// MARK: - Thread-safe Capture Delegate
+// MARK: - Thread-safe Capture Delegates
 
 private final class PhotoCaptureHelper: NSObject, AVCapturePhotoCaptureDelegate {
     private let completion: (Result<Data, Error>) -> Void
@@ -46,6 +51,33 @@ private final class PhotoCaptureHelper: NSObject, AVCapturePhotoCaptureDelegate 
     }
 }
 
+private final class MovieRecordingHelper: NSObject, AVCaptureFileOutputRecordingDelegate {
+    private let completion: (Result<URL, Error>) -> Void
+
+    init(completion: @escaping (Result<URL, Error>) -> Void) {
+        self.completion = completion
+    }
+
+    func fileOutput(
+        _ output: AVCaptureFileOutput,
+        didFinishRecordingTo outputFileURL: URL,
+        from connections: [AVCaptureConnection],
+        error: Error?
+    ) {
+        if let error {
+            let finished = (error as NSError).userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool ?? false
+            if finished && FileManager.default.fileExists(atPath: outputFileURL.path) {
+                completion(.success(outputFileURL))
+            } else {
+                try? FileManager.default.removeItem(at: outputFileURL)
+                completion(.failure(error))
+            }
+            return
+        }
+        completion(.success(outputFileURL))
+    }
+}
+
 // MARK: - Isolated AVFoundation Session Controller
 
 private final class CameraSessionController: NSObject, @unchecked Sendable {
@@ -53,10 +85,14 @@ private final class CameraSessionController: NSObject, @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "com.may.camera.session", qos: .userInitiated)
     private let photoOutput = AVCapturePhotoOutput()
+    private let movieOutput = AVCaptureMovieFileOutput()
     private var videoInput: AVCaptureDeviceInput?
-    private var delegates: [Int64: PhotoCaptureHelper] = [:]
+    private var audioInput: AVCaptureDeviceInput?
+    private var photoDelegates: [Int64: PhotoCaptureHelper] = [:]
+    private var movieDelegate: MovieRecordingHelper?
     private var isConfigured = false
     private var position: AVCaptureDevice.Position = .back
+    private var mode: CameraCaptureMode = .photo
 
     struct DeviceCapabilities: Sendable {
         let maxZoom: CGFloat
@@ -64,11 +100,12 @@ private final class CameraSessionController: NSObject, @unchecked Sendable {
         let position: AVCaptureDevice.Position
     }
 
-    func configureAndStart(completion: @escaping @Sendable (Result<DeviceCapabilities, Error>) -> Void) {
+    func configureAndStart(mode initialMode: CameraCaptureMode, completion: @escaping @Sendable (Result<DeviceCapabilities, Error>) -> Void) {
         queue.async {
+            self.mode = initialMode
             if !self.isConfigured {
                 do {
-                    try self.configureLocked(position: self.position)
+                    try self.configureLocked(position: self.position, mode: initialMode)
                     self.isConfigured = true
                 } catch {
                     completion(.failure(error))
@@ -85,17 +122,58 @@ private final class CameraSessionController: NSObject, @unchecked Sendable {
 
     func stop() {
         queue.async {
+            if self.movieOutput.isRecording {
+                self.movieOutput.stopRecording()
+            }
+            self.setTorchLocked(false)
             if self.session.isRunning {
                 self.session.stopRunning()
             }
         }
     }
 
+    func setMode(_ newMode: CameraCaptureMode, attachAudio: Bool, completion: @escaping @Sendable (Result<DeviceCapabilities, Error>) -> Void) {
+        queue.async {
+            guard !self.movieOutput.isRecording else {
+                completion(.success(self.currentCapabilitiesLocked()))
+                return
+            }
+            self.mode = newMode
+            self.setTorchLocked(false)
+            self.session.beginConfiguration()
+            let targetPreset: AVCaptureSession.Preset = (newMode == .video) ? .high : .photo
+            if self.session.canSetSessionPreset(targetPreset) {
+                self.session.sessionPreset = targetPreset
+            }
+            if newMode == .video && attachAudio {
+                self.attachAudioIfPossibleLocked()
+            } else if newMode == .photo {
+                self.detachAudioLocked()
+            }
+            self.session.commitConfiguration()
+            completion(.success(self.currentCapabilitiesLocked()))
+        }
+    }
+
+    func ensureAudioAttached() {
+        queue.async {
+            guard self.mode == .video, self.audioInput == nil else { return }
+            self.session.beginConfiguration()
+            self.attachAudioIfPossibleLocked()
+            self.session.commitConfiguration()
+        }
+    }
+
     func switchCamera(completion: @escaping @Sendable (Result<DeviceCapabilities, Error>) -> Void) {
         queue.async {
+            guard !self.movieOutput.isRecording else {
+                completion(.success(self.currentCapabilitiesLocked()))
+                return
+            }
             let next: AVCaptureDevice.Position = (self.position == .back) ? .front : .back
             do {
-                try self.configureLocked(position: next)
+                self.setTorchLocked(false)
+                try self.configureLocked(position: next, mode: self.mode)
                 self.position = next
                 let caps = self.currentCapabilitiesLocked()
                 completion(.success(caps))
@@ -182,12 +260,93 @@ private final class CameraSessionController: NSObject, @unchecked Sendable {
             let uniqueId = settings.uniqueID
             let helper = PhotoCaptureHelper { [weak self] result in
                 self?.queue.async {
-                    self?.delegates.removeValue(forKey: uniqueId)
+                    self?.photoDelegates.removeValue(forKey: uniqueId)
                 }
                 completion(result)
             }
-            self.delegates[uniqueId] = helper
+            self.photoDelegates[uniqueId] = helper
             self.photoOutput.capturePhoto(with: settings, delegate: helper)
+        }
+    }
+
+    func startRecording(
+        enableTorch: Bool,
+        orientation: AVCaptureVideoOrientation,
+        completion: @escaping @Sendable (Result<URL, Error>) -> Void
+    ) {
+        queue.async {
+            guard self.session.isRunning, !self.movieOutput.isRecording else {
+                completion(.failure(MayError(.file, "Không thể bắt đầu quay video.")))
+                return
+            }
+
+            if let connection = self.movieOutput.connection(with: .video) {
+                if connection.isVideoOrientationSupported {
+                    connection.videoOrientation = orientation
+                }
+                if connection.isVideoMirroringSupported {
+                    connection.isVideoMirrored = (self.position == .front)
+                }
+                if connection.isVideoStabilizationSupported {
+                    connection.preferredVideoStabilizationMode = .auto
+                }
+            }
+
+            if enableTorch {
+                self.setTorchLocked(true)
+            }
+
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("may_rec_\(UUID().uuidString).mov")
+            let helper = MovieRecordingHelper { [weak self] result in
+                self?.queue.async {
+                    self?.setTorchLocked(false)
+                    self?.movieDelegate = nil
+                }
+                completion(result)
+            }
+            self.movieDelegate = helper
+            self.movieOutput.startRecording(to: tempURL, recordingDelegate: helper)
+        }
+    }
+
+    func stopRecording() {
+        queue.async {
+            if self.movieOutput.isRecording {
+                self.movieOutput.stopRecording()
+            }
+        }
+    }
+
+    private func setTorchLocked(_ on: Bool) {
+        guard let device = videoInput?.device, device.hasTorch else { return }
+        let target: AVCaptureDevice.TorchMode = on ? .on : .off
+        guard device.isTorchModeSupported(target) else { return }
+        do {
+            try device.lockForConfiguration()
+            device.torchMode = target
+            device.unlockForConfiguration()
+        } catch {
+            // Non-fatal torch error.
+        }
+    }
+
+    private func attachAudioIfPossibleLocked() {
+        guard audioInput == nil,
+              AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+              let mic = AVCaptureDevice.default(for: .audio),
+              let input = try? AVCaptureDeviceInput(device: mic),
+              session.canAddInput(input) else {
+            return
+        }
+        session.addInput(input)
+        audioInput = input
+    }
+
+    private func detachAudioLocked() {
+        if let existing = audioInput {
+            session.removeInput(existing)
+            audioInput = nil
         }
     }
 
@@ -199,7 +358,7 @@ private final class CameraSessionController: NSObject, @unchecked Sendable {
         return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
     }
 
-    private func configureLocked(position targetPos: AVCaptureDevice.Position) throws {
+    private func configureLocked(position targetPos: AVCaptureDevice.Position, mode targetMode: CameraCaptureMode) throws {
         guard let device = pickDevice(for: targetPos) else {
             throw MayError(.file, "Không tìm thấy ống kính máy ảnh.")
         }
@@ -208,8 +367,9 @@ private final class CameraSessionController: NSObject, @unchecked Sendable {
         session.beginConfiguration()
         defer { session.commitConfiguration() }
 
-        if session.canSetSessionPreset(.photo) {
-            session.sessionPreset = .photo
+        let preset: AVCaptureSession.Preset = (targetMode == .video) ? .high : .photo
+        if session.canSetSessionPreset(preset) {
+            session.sessionPreset = preset
         }
 
         if let existing = videoInput {
@@ -224,6 +384,15 @@ private final class CameraSessionController: NSObject, @unchecked Sendable {
 
         if !session.outputs.contains(photoOutput), session.canAddOutput(photoOutput) {
             session.addOutput(photoOutput)
+        }
+        if !session.outputs.contains(movieOutput), session.canAddOutput(movieOutput) {
+            session.addOutput(movieOutput)
+        }
+
+        if targetMode == .video {
+            attachAudioIfPossibleLocked()
+        } else {
+            detachAudioLocked()
         }
 
         try? device.lockForConfiguration()
@@ -251,12 +420,15 @@ private final class CameraSessionController: NSObject, @unchecked Sendable {
 final class CameraEngine: ObservableObject {
     @Published var isAuthorized = false
     @Published var permissionDenied = false
+    @Published var captureMode: CameraCaptureMode = .photo
     @Published var flashMode: AVCaptureDevice.FlashMode = .auto
     @Published var hasFlash = true
     @Published var cameraPosition: AVCaptureDevice.Position = .back
     @Published var zoomFactor: CGFloat = 1.0
     @Published var maxZoomFactor: CGFloat = 5.0
     @Published var isCapturing = false
+    @Published var isRecording = false
+    @Published var recordingSeconds: Int = 0
     @Published var focusPoint: CGPoint? = nil
     @Published var errorMessage: String = ""
 
@@ -264,6 +436,7 @@ final class CameraEngine: ObservableObject {
     private var lastValidOrientation: AVCaptureVideoOrientation = .portrait
     private var orientationObserver: NSObjectProtocol?
     private var focusResetTask: Task<Void, Never>?
+    private var recordTimerTask: Task<Void, Never>?
 
     var session: AVCaptureSession { controller.session }
 
@@ -308,12 +481,44 @@ final class CameraEngine: ObservableObject {
 
     func stop() {
         focusResetTask?.cancel()
+        recordTimerTask?.cancel()
+        isRecording = false
         if let obs = orientationObserver {
             NotificationCenter.default.removeObserver(obs)
             orientationObserver = nil
         }
         UIDevice.current.endGeneratingDeviceOrientationNotifications()
         controller.stop()
+    }
+
+    func selectMode(_ newMode: CameraCaptureMode) {
+        guard newMode != captureMode, !isRecording, !isCapturing else { return }
+        captureMode = newMode
+
+        if newMode == .video {
+            let audioStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+            if audioStatus == .notDetermined {
+                AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                    Task { @MainActor [weak self] in
+                        if granted {
+                            self?.controller.ensureAudioAttached()
+                        }
+                    }
+                }
+            }
+        }
+
+        let attachAudio = (newMode == .video) && (AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)
+        controller.setMode(newMode, attachAudio: attachAudio) { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if case .success(let caps) = result {
+                    self.hasFlash = caps.hasFlash
+                    self.maxZoomFactor = caps.maxZoom
+                    self.zoomFactor = 1.0
+                }
+            }
+        }
     }
 
     func cycleFlash() {
@@ -326,6 +531,7 @@ final class CameraEngine: ObservableObject {
     }
 
     func switchCamera() {
+        guard !isRecording else { return }
         controller.switchCamera { [weak self] result in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -364,7 +570,7 @@ final class CameraEngine: ObservableObject {
     }
 
     func captureJPEGData() async throws -> Data {
-        guard !isCapturing else { throw MayError(.cancelled) }
+        guard !isCapturing, !isRecording else { throw MayError(.cancelled) }
         isCapturing = true
         defer { isCapturing = false }
 
@@ -377,8 +583,38 @@ final class CameraEngine: ObservableObject {
         }
     }
 
+    func startVideoRecording(onFinished: @escaping @MainActor (Result<URL, Error>) -> Void) {
+        guard !isRecording, !isCapturing else { return }
+        isRecording = true
+        recordingSeconds = 0
+
+        recordTimerTask?.cancel()
+        recordTimerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled, let self, self.isRecording else { break }
+                self.recordingSeconds += 1
+            }
+        }
+
+        let enableTorch = (flashMode == .on) && (cameraPosition == .back)
+        let chosenOrientation = lastValidOrientation
+        controller.startRecording(enableTorch: enableTorch, orientation: chosenOrientation) { [weak self] result in
+            Task { @MainActor [weak self] in
+                self?.recordTimerTask?.cancel()
+                self?.isRecording = false
+                onFinished(result)
+            }
+        }
+    }
+
+    func stopVideoRecording() {
+        guard isRecording else { return }
+        controller.stopRecording()
+    }
+
     private func startSession() {
-        controller.configureAndStart { [weak self] result in
+        controller.configureAndStart(mode: captureMode) { [weak self] result in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 switch result {
@@ -574,7 +810,7 @@ private struct LiveCameraTimemarkStamp: View {
     }
 }
 
-// MARK: - Main Timemark Camera View
+// MARK: - Main Timemark Camera View (Photo + Video)
 
 struct TimemarkCameraView: View {
     @EnvironmentObject private var store: MayStore
@@ -585,6 +821,7 @@ struct TimemarkCameraView: View {
 
     @State private var showTimemarkSheet = false
     @State private var showShutterFlash = false
+    @State private var isProcessingVideo = false
     @State private var lastThumbnail: UIImage? = nil
     @State private var capturedCount: Int = 0
 
@@ -600,18 +837,26 @@ struct TimemarkCameraView: View {
                     .padding(.top, 6)
                     .padding(.bottom, 10)
 
-                Spacer(minLength: 4)
-
-                viewfinder
-                    .aspectRatio(3.0 / 4.0, contentMode: .fit)
-                    .frame(maxWidth: .infinity)
-                    .clipped()
-
-                Spacer(minLength: 8)
+                if engine.captureMode == .photo {
+                    Spacer(minLength: 4)
+                    viewfinder
+                        .aspectRatio(3.0 / 4.0, contentMode: .fit)
+                        .frame(maxWidth: .infinity)
+                        .clipped()
+                    Spacer(minLength: 8)
+                } else {
+                    viewfinder
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .padding(.bottom, 10)
+                }
 
                 constructionQuickBar
                     .padding(.horizontal, 14)
-                    .padding(.bottom, 16)
+                    .padding(.bottom, 10)
+
+                modeSwitcher
+                    .padding(.bottom, 12)
 
                 shutterBar
                     .padding(.horizontal, 26)
@@ -652,6 +897,9 @@ struct TimemarkCameraView: View {
     private var topBar: some View {
         HStack(spacing: 10) {
             Button {
+                if engine.isRecording {
+                    engine.stopVideoRecording()
+                }
                 dismiss()
             } label: {
                 Image(systemName: "xmark")
@@ -660,39 +908,66 @@ struct TimemarkCameraView: View {
                     .frame(width: 36, height: 36)
                     .background(Color.white.opacity(0.14), in: Circle())
             }
+            .disabled(isProcessingVideo)
 
             Spacer()
 
-            // Quick 1-tap Timemark mode switch right on the camera screen.
-            Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                store.setTimemarkEnabled(!store.config.timemarkEnabled, silent: true)
-            } label: {
+            if engine.isRecording {
                 HStack(spacing: 7) {
-                    Image(systemName: store.config.timemarkEnabled ? "clock.badge.checkmark.fill" : "clock")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(store.config.timemarkEnabled ? accentYellow : .white.opacity(0.6))
-
-                    Text("Ngày giờ · Vị trí")
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(store.config.timemarkEnabled ? .white : .white.opacity(0.65))
-
-                    Capsule()
-                        .fill(store.config.timemarkEnabled ? accentYellow : Color.white.opacity(0.24))
-                        .frame(width: 28, height: 16)
-                        .overlay(alignment: store.config.timemarkEnabled ? .trailing : .leading) {
-                            Circle()
-                                .fill(store.config.timemarkEnabled ? Color.black : Color.white)
-                                .frame(width: 12, height: 12)
-                                .padding(2)
-                        }
-                        .animation(.easeInOut(duration: 0.16), value: store.config.timemarkEnabled)
+                    Circle()
+                        .fill(Color.red)
+                        .frame(width: 8, height: 8)
+                    Text(formatRecordingTime(engine.recordingSeconds))
+                        .font(.subheadline.weight(.bold).monospacedDigit())
+                        .foregroundColor(.white)
                 }
-                .padding(.horizontal, 11)
+                .padding(.horizontal, 14)
                 .padding(.vertical, 7)
-                .background(Color.white.opacity(0.14), in: Capsule())
+                .background(Color.red.opacity(0.28), in: Capsule())
+            } else if isProcessingVideo {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.white)
+                    Text("Đang lưu video…")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.white)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(Color.white.opacity(0.16), in: Capsule())
+            } else {
+                // Quick 1-tap Timemark mode switch right on the camera screen.
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    store.setTimemarkEnabled(!store.config.timemarkEnabled, silent: true)
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: store.config.timemarkEnabled ? "clock.badge.checkmark.fill" : "clock")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(store.config.timemarkEnabled ? accentYellow : .white.opacity(0.6))
+
+                        Text("Ngày giờ · Vị trí")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(store.config.timemarkEnabled ? .white : .white.opacity(0.65))
+
+                        Capsule()
+                            .fill(store.config.timemarkEnabled ? accentYellow : Color.white.opacity(0.24))
+                            .frame(width: 28, height: 16)
+                            .overlay(alignment: store.config.timemarkEnabled ? .trailing : .leading) {
+                                Circle()
+                                    .fill(store.config.timemarkEnabled ? Color.black : Color.white)
+                                    .frame(width: 12, height: 12)
+                                    .padding(2)
+                            }
+                            .animation(.easeInOut(duration: 0.16), value: store.config.timemarkEnabled)
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .background(Color.white.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
 
             Spacer()
 
@@ -706,8 +981,8 @@ struct TimemarkCameraView: View {
                     .frame(width: 36, height: 36)
                     .background(Color.white.opacity(0.14), in: Circle())
             }
-            .opacity(engine.hasFlash ? 1 : 0.35)
-            .disabled(!engine.hasFlash)
+            .opacity(engine.hasFlash && !engine.isRecording ? 1 : 0.35)
+            .disabled(!engine.hasFlash || engine.isRecording)
         }
     }
 
@@ -720,7 +995,13 @@ struct TimemarkCameraView: View {
         }
     }
 
-    // MARK: 4:3 Live Viewfinder
+    private func formatRecordingTime(_ secs: Int) -> String {
+        let m = secs / 60
+        let s = secs % 60
+        return String(format: "%02d:%02d", m, s)
+    }
+
+    // MARK: Live Viewfinder
 
     private var viewfinder: some View {
         ZStack {
@@ -743,7 +1024,6 @@ struct TimemarkCameraView: View {
                 CameraPreviewRepresentable(engine: engine)
             }
 
-            // Subtle bottom gradient inside viewfinder when Timemark is active so stamp is always crisp.
             if store.config.timemarkEnabled {
                 VStack {
                     Spacer()
@@ -757,7 +1037,6 @@ struct TimemarkCameraView: View {
                 .allowsHitTesting(false)
             }
 
-            // Focus indicator square.
             if let pt = engine.focusPoint {
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
                     .stroke(accentYellow, lineWidth: 1.5)
@@ -766,12 +1045,13 @@ struct TimemarkCameraView: View {
                     .allowsHitTesting(false)
             }
 
-            // Live WYSIWYG Timemark stamp (tappable to edit floor or site address).
             VStack {
                 Spacer()
                 HStack(alignment: .bottom, spacing: 10) {
                     Button {
-                        showTimemarkSheet = true
+                        if !engine.isRecording {
+                            showTimemarkSheet = true
+                        }
                     } label: {
                         LiveCameraTimemarkStamp(config: store.config, location: location)
                     }
@@ -825,7 +1105,6 @@ struct TimemarkCameraView: View {
         let activeAddress = location.resolvedAddress(for: store.config) ?? ""
 
         return HStack(spacing: 8) {
-            // 1-tap Floor Stepper: [-] [Tầng X] [+]
             HStack(spacing: 0) {
                 Button {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -871,7 +1150,6 @@ struct TimemarkCameraView: View {
             }
             .background(Color.white.opacity(0.14), in: Capsule())
 
-            // Specific Address / Site Picker Button
             Button {
                 showTimemarkSheet = true
             } label: {
@@ -896,7 +1174,8 @@ struct TimemarkCameraView: View {
             }
             .buttonStyle(.plain)
         }
-        .opacity(store.config.timemarkEnabled ? 1.0 : 0.45)
+        .opacity((store.config.timemarkEnabled && !engine.isRecording) ? 1.0 : 0.4)
+        .disabled(engine.isRecording)
     }
 
     private func addressChipTitle(activeAddress: String) -> String {
@@ -910,11 +1189,34 @@ struct TimemarkCameraView: View {
         return activeAddress.isEmpty ? "GPS tự động" : activeAddress
     }
 
+    // MARK: Photo / Video Mode Switcher
+
+    private var modeSwitcher: some View {
+        HStack(spacing: 20) {
+            ForEach(CameraCaptureMode.allCases, id: \.self) { m in
+                let active = engine.captureMode == m
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    engine.selectMode(m)
+                } label: {
+                    Text(m.rawValue)
+                        .font(.system(size: 12.5, weight: active ? .bold : .semibold))
+                        .tracking(0.8)
+                        .foregroundColor(active ? accentYellow : .white.opacity(0.6))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .opacity(engine.isRecording || isProcessingVideo ? 0.35 : 1.0)
+        .disabled(engine.isRecording || isProcessingVideo)
+    }
+
     // MARK: Shutter Row
 
     private var shutterBar: some View {
         HStack {
-            // Left: Last captured thumbnail + counter (tap to close and see Library)
             Button {
                 dismiss()
             } label: {
@@ -952,31 +1254,43 @@ struct TimemarkCameraView: View {
                 }
             }
             .buttonStyle(.plain)
+            .opacity(engine.isRecording ? 0.35 : 1.0)
+            .disabled(engine.isRecording)
 
             Spacer()
 
-            // Center: Classic Apple Shutter Button
+            // Center Shutter / Record Button
             Button {
-                captureShot()
+                if engine.captureMode == .photo {
+                    captureShot()
+                } else {
+                    toggleVideoRecording()
+                }
             } label: {
                 ZStack {
                     Circle()
                         .stroke(Color.white, lineWidth: 4)
                         .frame(width: 72, height: 72)
 
-                    Circle()
-                        .fill(Color.white)
-                        .frame(width: 58, height: 58)
-                        .scaleEffect(engine.isCapturing ? 0.88 : 1.0)
-                        .animation(.easeOut(duration: 0.12), value: engine.isCapturing)
+                    if engine.captureMode == .photo {
+                        Circle()
+                            .fill(Color.white)
+                            .frame(width: 58, height: 58)
+                            .scaleEffect(engine.isCapturing ? 0.88 : 1.0)
+                            .animation(.easeOut(duration: 0.12), value: engine.isCapturing)
+                    } else {
+                        RoundedRectangle(cornerRadius: engine.isRecording ? 8 : 29, style: .continuous)
+                            .fill(Color(red: 1.0, green: 59 / 255, blue: 48 / 255))
+                            .frame(width: engine.isRecording ? 30 : 58, height: engine.isRecording ? 30 : 58)
+                            .animation(.easeInOut(duration: 0.18), value: engine.isRecording)
+                    }
                 }
             }
             .buttonStyle(.plain)
-            .disabled(!engine.isAuthorized || engine.isCapturing)
+            .disabled(!engine.isAuthorized || engine.isCapturing || isProcessingVideo)
 
             Spacer()
 
-            // Right: Flip Camera
             Button {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 engine.switchCamera()
@@ -988,10 +1302,12 @@ struct TimemarkCameraView: View {
                     .background(Color.white.opacity(0.14), in: Circle())
             }
             .buttonStyle(.plain)
+            .opacity(engine.isRecording ? 0.35 : 1.0)
+            .disabled(engine.isRecording)
         }
     }
 
-    // MARK: Capture & Stamp Pipeline
+    // MARK: Photo & Video Pipelines
 
     private func captureShot() {
         guard !engine.isCapturing else { return }
@@ -1024,8 +1340,39 @@ struct TimemarkCameraView: View {
                 capturedCount += 1
                 store.enqueueCapturedFile(processed.0, album: targetAlbum)
             } catch let err as MayError where err.code == .cancelled {
-                // Ignore rapid duplicate trigger.
+                // Ignore duplicate tap.
             } catch {
+                store.notify(error.localizedDescription)
+            }
+        }
+    }
+
+    private func toggleVideoRecording() {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        if engine.isRecording {
+            engine.stopVideoRecording()
+            return
+        }
+
+        let stamp = location.currentStamp(for: store.config)
+        let targetAlbum = store.config.album
+
+        engine.startVideoRecording { result in
+            switch result {
+            case .success(let rawURL):
+                isProcessingVideo = true
+                Task {
+                    let finalized = await MediaService.finalizeRecordedVideo(inputURL: rawURL, timemark: stamp)
+                    let previewThumb: UIImage? = await Task.detached(priority: .utility) {
+                        let (data, _) = MediaService.makeVideoThumbnailAndDuration(from: finalized.tempURL)
+                        return data.flatMap { MediaService.decodeForDisplay(data: $0) }
+                    }.value
+                    lastThumbnail = previewThumb
+                    capturedCount += 1
+                    isProcessingVideo = false
+                    store.enqueueCapturedFile(finalized, album: targetAlbum)
+                }
+            case .failure(let error):
                 store.notify(error.localizedDescription)
             }
         }
@@ -1049,7 +1396,7 @@ struct TimemarkConfigSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("Hiển thị trên ảnh") {
+                Section("Hiển thị trên ảnh & video") {
                     Toggle("Bật dấu Timemark", isOn: Binding(
                         get: { store.config.timemarkEnabled },
                         set: { store.setTimemarkEnabled($0, silent: true) }

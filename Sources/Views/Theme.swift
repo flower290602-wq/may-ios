@@ -34,6 +34,28 @@ struct PhotoThumbnailView: View {
                     Image(uiImage: activeImage)
                         .resizable()
                         .scaledToFill()
+                } else if job.isVideo {
+                    Image(systemName: "video.fill")
+                        .font(.system(size: 20))
+                        .foregroundColor(.secondary)
+                }
+            }
+            .overlay(alignment: .bottomLeading) {
+                if job.isVideo && showStatusMark {
+                    HStack(spacing: 3) {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 8, weight: .bold))
+                        let dur = MediaService.formatDuration(job.duration)
+                        if !dur.isEmpty {
+                            Text(dur)
+                                .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                        }
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(Color.black.opacity(0.55), in: Capsule())
+                    .padding(5)
                 }
             }
             .overlay(alignment: .bottomTrailing) {

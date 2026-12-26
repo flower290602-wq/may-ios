@@ -1,6 +1,21 @@
 import CryptoKit
 import Foundation
 
+struct LocalStorageBreakdown: Sendable {
+    let pendingBytes: Int64
+    let displayCacheBytes: Int64
+    let thumbnailBytes: Int64
+    let tempBytes: Int64
+
+    var totalBytes: Int64 {
+        pendingBytes + displayCacheBytes + thumbnailBytes + tempBytes
+    }
+
+    var clearableBytes: Int64 {
+        displayCacheBytes + tempBytes
+    }
+}
+
 final class LocalStore: @unchecked Sendable {
     static let shared = LocalStore()
 
@@ -139,8 +154,8 @@ final class LocalStore: @unchecked Sendable {
             try? data.write(to: url, options: .atomic)
             guard let self else { return }
             self.displayWriteCount += 1
-            if self.displayWriteCount % 10 == 0 {
-                self.trimDisplayCacheIfNeeded(maxBytes: 250 * 1024 * 1024)
+            if self.displayWriteCount % 3 == 0 {
+                self.trimDisplayCacheIfNeeded(maxBytes: 40 * 1024 * 1024)
             }
         }
     }
@@ -211,5 +226,69 @@ final class LocalStore: @unchecked Sendable {
         } catch {
             return nil
         }
+    }
+
+    func makeTemporaryPlaybackURL(extension ext: String) -> URL {
+        let cleanExt = ext.isEmpty ? "mp4" : ext.lowercased()
+        let dir = fm.temporaryDirectory.appendingPathComponent("MayVideoPlay", isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("play_\(UUID().uuidString).\(cleanExt)")
+    }
+
+    func cleanTemporaryFiles() {
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            let tmp = self.fm.temporaryDirectory
+            guard let items = try? self.fm.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil) else { return }
+            for url in items {
+                let name = url.lastPathComponent
+                if name.hasPrefix("may_") || name.hasPrefix("MayShare-") || name == "MayVideoPlay" || name.hasSuffix(".jpg") || name.hasSuffix(".mov") || name.hasSuffix(".mp4") {
+                    try? self.fm.removeItem(at: url)
+                }
+            }
+            URLCache.shared.removeAllCachedResponses()
+        }
+    }
+
+    func clearDisplayCacheAndTemp() {
+        ioQueue.sync {
+            if let urls = try? fm.contentsOfDirectory(at: displayDirectory, includingPropertiesForKeys: nil) {
+                for url in urls {
+                    try? fm.removeItem(at: url)
+                }
+            }
+            let tmp = fm.temporaryDirectory
+            if let items = try? fm.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil) {
+                for url in items {
+                    try? fm.removeItem(at: url)
+                }
+            }
+            URLCache.shared.removeAllCachedResponses()
+        }
+    }
+
+    func calculateStorageBreakdown() -> LocalStorageBreakdown {
+        LocalStorageBreakdown(
+            pendingBytes: directorySize(pendingDirectory),
+            displayCacheBytes: directorySize(displayDirectory),
+            thumbnailBytes: directorySize(thumbnailsDirectory),
+            tempBytes: directorySize(fm.temporaryDirectory)
+        )
+    }
+
+    private func directorySize(_ dir: URL) -> Int64 {
+        guard let enumerator = fm.enumerator(
+            at: dir,
+            includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+        var total: Int64 = 0
+        for case let url as URL in enumerator {
+            let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+            if vals?.isRegularFile == true {
+                total += Int64(vals?.fileSize ?? 0)
+            }
+        }
+        return total
     }
 }

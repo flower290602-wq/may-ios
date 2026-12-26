@@ -12,6 +12,7 @@ struct SyncedDrivePhoto: Sendable {
     let name: String
     let hash: String
     let size: Int64
+    let duration: Double?
     let created: TimeInterval
     let mimeType: String
 }
@@ -46,6 +47,9 @@ private struct DriveAboutResponse: Decodable {
 }
 
 private struct DriveFileMetadata: Decodable {
+    struct VideoMetadata: Decodable {
+        let durationMillis: String?
+    }
     let id: String?
     let name: String?
     let size: String?
@@ -54,10 +58,17 @@ private struct DriveFileMetadata: Decodable {
     let trashed: Bool?
     let mimeType: String?
     let createdTime: String?
+    let thumbnailLink: String?
+    let videoMediaMetadata: VideoMetadata?
     let appProperties: [String: String]?
 
     var sizeInt64: Int64 {
         Int64(size ?? "") ?? 0
+    }
+
+    var durationSeconds: Double? {
+        guard let raw = videoMediaMetadata?.durationMillis, let ms = Double(raw), ms > 0 else { return nil }
+        return ms / 1000.0
     }
 }
 
@@ -97,8 +108,10 @@ actor GoogleDriveService {
     private init() {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 180
-        cfg.timeoutIntervalForResource = 600
+        cfg.timeoutIntervalForResource = 1800
         cfg.waitsForConnectivity = true
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         self.session = URLSession(configuration: cfg)
     }
 
@@ -542,6 +555,52 @@ actor GoogleDriveService {
         return data
     }
 
+    /// Streams a Drive file directly to a local file URL without loading large videos into RAM.
+    func downloadFileToURL(account: DriveAccount, clientID: String, fileId: String, destinationURL: URL) async throws {
+        guard let encoded = fileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let url = URL(string: "\(apiBase)/files/\(encoded)?alt=media") else {
+            throw MayError(.drive)
+        }
+
+        let grant: AccessGrant
+        do {
+            grant = try await freshGrant(for: account, clientID: clientID)
+        } catch let err as MayError where err.code == .auth && account.remembered {
+            grant = try await renew(accountId: account.id, clientID: clientID)
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("Bearer \(grant.token)", forHTTPHeaderField: "Authorization")
+
+        let (tempURL, response) = try await session.download(for: request)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            try? FileManager.default.removeItem(at: tempURL)
+            throw MayError(.drive)
+        }
+        if FileManager.default.fileExists(atPath: destinationURL.path) {
+            try? FileManager.default.removeItem(at: destinationURL)
+        }
+        try FileManager.default.moveItem(at: tempURL, to: destinationURL)
+    }
+
+    /// Fetches a lightweight Drive-generated thumbnail (~15-30 KB) without downloading full photos or videos.
+    func downloadThumbnailData(account: DriveAccount, clientID: String, fileId: String) async throws -> Data? {
+        guard let encoded = fileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let metaURL = URL(string: "\(apiBase)/files/\(encoded)?fields=thumbnailLink") else {
+            return nil
+        }
+        let (metaData, _) = try await callDrive(account: account, clientID: clientID, url: metaURL)
+        let meta = try JSONDecoder().decode(DriveFileMetadata.self, from: metaData)
+        guard let rawLink = meta.thumbnailLink, !rawLink.isEmpty,
+              let thumbURL = URL(string: rawLink) else {
+            return nil
+        }
+        let (thumbData, _) = try await callDrive(account: account, clientID: clientID, url: thumbURL)
+        return thumbData.isEmpty ? nil : thumbData
+    }
+
     /// Moves a Drive file created by Mây to Google Drive Trash (recoverable for 30 days, removed from app sync).
     func trashFile(account: DriveAccount, clientID: String, fileId: String) async throws {
         guard let encoded = fileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
@@ -605,16 +664,16 @@ actor GoogleDriveService {
             return DriveGallerySnapshot(discoveredAlbums: discoveredAlbums, photos: [])
         }
 
-        // List all image files accessible to Mây and keep those belonging to discovered album folders.
+        // List all image & video files accessible to Mây and keep those belonging to discovered album folders.
         var photos: [SyncedDrivePhoto] = []
         var filePageToken: String? = nil
         repeat {
             var components = URLComponents(string: "\(apiBase)/files")!
             var items = [
-                URLQueryItem(name: "q", value: "trashed = false and mimeType contains 'image/'"),
+                URLQueryItem(name: "q", value: "trashed = false and (mimeType contains 'image/' or mimeType contains 'video/')"),
                 URLQueryItem(name: "spaces", value: "drive"),
                 URLQueryItem(name: "pageSize", value: "200"),
-                URLQueryItem(name: "fields", value: "nextPageToken,files(id,name,parents,size,mimeType,createdTime,sha256Checksum,appProperties)")
+                URLQueryItem(name: "fields", value: "nextPageToken,files(id,name,parents,size,mimeType,createdTime,sha256Checksum,videoMediaMetadata(durationMillis),appProperties)")
             ]
             if let filePageToken {
                 items.append(URLQueryItem(name: "pageToken", value: filePageToken))
@@ -638,6 +697,7 @@ actor GoogleDriveService {
                     name: file.name ?? "IMG.jpg",
                     hash: hash,
                     size: file.sizeInt64,
+                    duration: file.durationSeconds,
                     created: created,
                     mimeType: file.mimeType ?? "image/jpeg"
                 ))

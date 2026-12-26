@@ -1,3 +1,4 @@
+import AVFoundation
 import CryptoKit
 import Foundation
 import ImageIO
@@ -14,7 +15,8 @@ enum MediaService {
     private static let allowedMimeTypes: Set<String> = [
         "image/jpeg", "image/png", "image/webp", "image/gif",
         "image/heif", "image/heic", "image/avif", "image/tiff",
-        "image/bmp", "image/x-adobe-dng"
+        "image/bmp", "image/x-adobe-dng",
+        "video/mp4", "video/quicktime", "video/x-m4v", "video/webm"
     ]
 
     private static let extToMime: [String: String] = [
@@ -29,8 +31,27 @@ enum MediaService {
         "avif": "image/avif",
         "tif": "image/tiff",
         "tiff": "image/tiff",
-        "bmp": "image/bmp"
+        "bmp": "image/bmp",
+        "mp4": "video/mp4",
+        "mov": "video/quicktime",
+        "m4v": "video/x-m4v",
+        "webm": "video/webm"
     ]
+
+    static func isVideoMime(_ mime: String) -> Bool {
+        mime.lowercased().hasPrefix("video/")
+    }
+
+    static func formatDuration(_ seconds: Double?) -> String {
+        guard let seconds, seconds.isFinite, seconds >= 0 else { return "" }
+        let total = Int(round(seconds))
+        let mins = total / 60
+        let secs = total % 60
+        if mins >= 60 {
+            return String(format: "%d:%02d:%02d", mins / 60, mins % 60, secs)
+        }
+        return String(format: "%d:%02d", mins, secs)
+    }
 
     static func sanitizeFilename(_ raw: String, fallbackExt: String = "jpg") -> String {
         let cleaned = raw.unicodeScalars.map { scalar -> Character in
@@ -70,6 +91,9 @@ enum MediaService {
         case "com.compuserve.gif": return "image/gif"
         case "public.tiff": return "image/tiff"
         case "com.microsoft.bmp": return "image/bmp"
+        case "public.mpeg-4": return "video/mp4"
+        case "com.apple.quicktime-movie": return "video/quicktime"
+        case "com.apple.m4v-video": return "video/x-m4v"
         default: return nil
         }
     }
@@ -85,6 +109,10 @@ enum MediaService {
         case "image/tiff": return "tiff"
         case "image/avif": return "avif"
         case "image/bmp": return "bmp"
+        case "video/mp4": return "mp4"
+        case "video/quicktime": return "mov"
+        case "video/x-m4v": return "m4v"
+        case "video/webm": return "webm"
         default: return "jpg"
         }
     }
@@ -176,6 +204,149 @@ enum MediaService {
         return uiImage.jpegData(compressionQuality: quality)
     }
 
+    /// Extracts a lightweight JPEG thumbnail and duration from a local video file.
+    static func makeVideoThumbnailAndDuration(from fileURL: URL) -> (thumbData: Data?, duration: Double?) {
+        let asset = AVURLAsset(url: fileURL)
+        let seconds = CMTimeGetSeconds(asset.duration)
+        let duration: Double? = (seconds.isFinite && seconds > 0) ? seconds : nil
+
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 480, height: 480)
+        generator.requestedTimeToleranceBefore = CMTime(seconds: 0.5, preferredTimescale: 600)
+        generator.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
+
+        let targetTime = CMTime(seconds: min(0.2, max(0, (duration ?? 0) * 0.1)), preferredTimescale: 600)
+        if let cgImage = try? generator.copyCGImage(at: targetTime, actualTime: nil) {
+            let data = UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.78)
+            return (data, duration)
+        }
+        return (nil, duration)
+    }
+
+    /// Burns a crisp transparent Timemark overlay image into a recorded video using hardware-accelerated AVAssetExportSession.
+    static func finalizeRecordedVideo(inputURL: URL, timemark: TimemarkStamp?) async -> PickedMediaFile {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd_HHmmss"
+        let baseName = "VID_\(formatter.string(from: Date()))"
+
+        guard let timemark, timemark.hasVisibleContent else {
+            return PickedMediaFile(tempURL: inputURL, suggestedName: "\(baseName).mov", mimeType: "video/quicktime")
+        }
+
+        if let stampedURL = await exportVideoWithTimemark(inputURL: inputURL, stamp: timemark) {
+            try? FileManager.default.removeItem(at: inputURL)
+            return PickedMediaFile(tempURL: stampedURL, suggestedName: "\(baseName).mp4", mimeType: "video/mp4")
+        }
+
+        return PickedMediaFile(tempURL: inputURL, suggestedName: "\(baseName).mov", mimeType: "video/quicktime")
+    }
+
+    private static func exportVideoWithTimemark(inputURL: URL, stamp: TimemarkStamp) async -> URL? {
+        let asset = AVURLAsset(url: inputURL)
+        guard let videoTrack = asset.tracks(withMediaType: .video).first else { return nil }
+
+        let composition = AVMutableComposition()
+        let timeRange = CMTimeRange(start: .zero, duration: asset.duration)
+        guard timeRange.duration.seconds > 0.05 else { return nil }
+
+        guard let compVideo = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+            return nil
+        }
+        do {
+            try compVideo.insertTimeRange(timeRange, of: videoTrack, at: .zero)
+        } catch {
+            return nil
+        }
+
+        if let audioTrack = asset.tracks(withMediaType: .audio).first,
+           let compAudio = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+            try? compAudio.insertTimeRange(timeRange, of: audioTrack, at: .zero)
+        }
+
+        let naturalSize = videoTrack.naturalSize
+        let preferred = videoTrack.preferredTransform
+        let transformedRect = CGRect(origin: .zero, size: naturalSize).applying(preferred)
+        let renderSize = CGSize(width: abs(transformedRect.width), height: abs(transformedRect.height))
+        guard renderSize.width > 100, renderSize.height > 100 else { return nil }
+
+        // Normalize transform so the video always starts cleanly at (0, 0) upright.
+        let fixTransform = preferred.concatenating(
+            CGAffineTransform(translationX: -transformedRect.minX, y: -transformedRect.minY)
+        )
+
+        let layerInstruction = AVMutableVideoCompositionLayerInstruction(assetTrack: compVideo)
+        layerInstruction.setTransform(fixTransform, at: .zero)
+
+        let instruction = AVMutableVideoCompositionInstruction()
+        instruction.timeRange = timeRange
+        instruction.layerInstructions = [layerInstruction]
+
+        let videoComposition = AVMutableVideoComposition()
+        videoComposition.instructions = [instruction]
+        videoComposition.renderSize = renderSize
+        videoComposition.frameDuration = CMTime(value: 1, timescale: 30)
+
+        // Render our crisp Timemark overlay once onto a transparent bitmap matching renderSize.
+        guard let overlayCG = renderTransparentTimemarkOverlay(size: renderSize, stamp: stamp)?.cgImage else {
+            return nil
+        }
+
+        let parentLayer = CALayer()
+        parentLayer.frame = CGRect(origin: .zero, size: renderSize)
+
+        let videoLayer = CALayer()
+        videoLayer.frame = CGRect(origin: .zero, size: renderSize)
+
+        let overlayLayer = CALayer()
+        overlayLayer.frame = CGRect(origin: .zero, size: renderSize)
+        overlayLayer.contents = overlayCG
+        overlayLayer.contentsGravity = .resize
+
+        parentLayer.addSublayer(videoLayer)
+        parentLayer.addSublayer(overlayLayer)
+
+        videoComposition.animationTool = AVVideoCompositionCoreAnimationTool(
+            postProcessingAsVideoLayer: videoLayer,
+            in: parentLayer
+        )
+
+        let outURL = FileManager.default.temporaryDirectory.appendingPathComponent("may_vid_\(UUID().uuidString).mp4")
+        guard let exporter = AVAssetExportSession(asset: composition, presetName: AVAssetExportPreset1920x1080)
+            ?? AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else {
+            return nil
+        }
+        exporter.outputURL = outURL
+        exporter.outputFileType = .mp4
+        exporter.videoComposition = videoComposition
+        exporter.shouldOptimizeForNetworkUse = true
+
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            exporter.exportAsynchronously {
+                cont.resume()
+            }
+        }
+
+        if exporter.status == .completed && FileManager.default.fileExists(atPath: outURL.path) {
+            return outURL
+        }
+        try? FileManager.default.removeItem(at: outURL)
+        return nil
+    }
+
+    /// Renders only the transparent bottom-left Timemark stamp (used by CoreAnimation video export).
+    private static func renderTransparentTimemarkOverlay(size: CGSize, stamp: TimemarkStamp) -> UIImage? {
+        guard size.width > 100, size.height > 100, stamp.hasVisibleContent else { return nil }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = false
+
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        return renderer.image { ctx in
+            drawTimemarkContent(in: ctx.cgContext, pixelSize: size, stamp: stamp)
+        }
+    }
+
     /// Writes raw JPEG data from AVCapturePhotoOutput, burning in Timemark off-thread only when enabled.
     static func writeCameraJPEGData(_ rawData: Data, timemark: TimemarkStamp?) throws -> PickedMediaFile {
         let formatter = DateFormatter()
@@ -238,187 +409,190 @@ enum MediaService {
         let renderer = UIGraphicsImageRenderer(size: pixelSize, format: format)
         return renderer.image { ctx in
             image.draw(in: CGRect(origin: .zero, size: pixelSize))
+            drawTimemarkContent(in: ctx.cgContext, pixelSize: pixelSize, stamp: stamp)
+        }
+    }
 
-            let shortEdge = min(pixelSize.width, pixelSize.height)
-            let margin = shortEdge * 0.045
-            let maxTextWidth = pixelSize.width - margin * 2
-            let accentYellow = UIColor(red: 1.0, green: 204 / 255, blue: 0, alpha: 1.0)
+    private static func drawTimemarkContent(in cg: CGContext, pixelSize: CGSize, stamp: TimemarkStamp) {
+        let shortEdge = min(pixelSize.width, pixelSize.height)
+        let margin = shortEdge * 0.045
+        let maxTextWidth = pixelSize.width - margin * 2
+        let accentYellow = UIColor(red: 1.0, green: 204 / 255, blue: 0, alpha: 1.0)
 
-            // Subtle bottom gradient scrim for clean readability on bright backgrounds.
-            let hasFloor = (stamp.floor?.isEmpty == false)
-            let scrimHeight = shortEdge * (hasFloor ? 0.34 : 0.28)
-            let scrimRect = CGRect(x: 0, y: pixelSize.height - scrimHeight, width: pixelSize.width, height: scrimHeight)
-            if let gradient = CGGradient(
-                colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                colors: [UIColor.black.withAlphaComponent(0.0).cgColor, UIColor.black.withAlphaComponent(0.60).cgColor] as CFArray,
-                locations: [0.0, 1.0]
-            ) {
-                ctx.cgContext.drawLinearGradient(
-                    gradient,
-                    start: CGPoint(x: 0, y: scrimRect.minY),
-                    end: CGPoint(x: 0, y: scrimRect.maxY),
-                    options: []
-                )
+        // Subtle bottom gradient scrim for clean readability on bright backgrounds.
+        let hasFloor = (stamp.floor?.isEmpty == false)
+        let scrimHeight = shortEdge * (hasFloor ? 0.34 : 0.28)
+        let scrimRect = CGRect(x: 0, y: pixelSize.height - scrimHeight, width: pixelSize.width, height: scrimHeight)
+        if let gradient = CGGradient(
+            colorsSpace: CGColorSpaceCreateDeviceRGB(),
+            colors: [UIColor.black.withAlphaComponent(0.0).cgColor, UIColor.black.withAlphaComponent(0.60).cgColor] as CFArray,
+            locations: [0.0, 1.0]
+        ) {
+            cg.drawLinearGradient(
+                gradient,
+                start: CGPoint(x: 0, y: scrimRect.minY),
+                end: CGPoint(x: 0, y: scrimRect.maxY),
+                options: []
+            )
+        }
+
+        let shadow = NSShadow()
+        shadow.shadowColor = UIColor.black.withAlphaComponent(0.75)
+        shadow.shadowOffset = CGSize(width: 0, height: max(1, shortEdge * 0.002))
+        shadow.shadowBlurRadius = max(2, shortEdge * 0.006)
+
+        let locFont = UIFont.systemFont(ofSize: shortEdge * 0.025, weight: .medium)
+        let locParagraph = NSMutableParagraphStyle()
+        locParagraph.lineBreakMode = .byWordWrapping
+        locParagraph.lineSpacing = shortEdge * 0.005
+        let locAttrs: [NSAttributedString.Key: Any] = [
+            .font: locFont,
+            .foregroundColor: UIColor.white.withAlphaComponent(0.95),
+            .shadow: shadow,
+            .paragraphStyle: locParagraph
+        ]
+
+        let locationLine: String? = {
+            if let addr = stamp.address, !addr.isEmpty { return addr }
+            if let coord = stamp.coordinateText, !coord.isEmpty { return coord }
+            return nil
+        }()
+
+        var bottomY = pixelSize.height - margin
+
+        // 1. Draw location line at the very bottom (if enabled & available).
+        if let locationLine {
+            let pinSize = shortEdge * 0.027
+            let pinGap = shortEdge * 0.010
+            let textMaxW = max(100, maxTextWidth - pinSize - pinGap)
+            let locRect = (locationLine as NSString).boundingRect(
+                with: CGSize(width: textMaxW, height: locFont.lineHeight * 2.4),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: locAttrs,
+                context: nil
+            )
+            let locHeight = ceil(locRect.height)
+            let locY = bottomY - locHeight
+
+            if let pin = UIImage(systemName: "mappin.and.ellipse")?
+                .withTintColor(accentYellow, renderingMode: .alwaysOriginal) {
+                let pinY = locY + max(0, (locFont.lineHeight - pinSize) / 2)
+                pin.draw(in: CGRect(x: margin, y: pinY, width: pinSize, height: pinSize))
             }
 
-            let shadow = NSShadow()
-            shadow.shadowColor = UIColor.black.withAlphaComponent(0.75)
-            shadow.shadowOffset = CGSize(width: 0, height: max(1, shortEdge * 0.002))
-            shadow.shadowBlurRadius = max(2, shortEdge * 0.006)
+            (locationLine as NSString).draw(
+                in: CGRect(x: margin + pinSize + pinGap, y: locY, width: textMaxW, height: locHeight + 4),
+                withAttributes: locAttrs
+            )
+            bottomY = locY - shortEdge * 0.014
+        }
 
-            let locFont = UIFont.systemFont(ofSize: shortEdge * 0.025, weight: .medium)
-            let locParagraph = NSMutableParagraphStyle()
-            locParagraph.lineBreakMode = .byWordWrapping
-            locParagraph.lineSpacing = shortEdge * 0.005
-            let locAttrs: [NSAttributedString.Key: Any] = [
-                .font: locFont,
-                .foregroundColor: UIColor.white.withAlphaComponent(0.95),
-                .shadow: shadow,
-                .paragraphStyle: locParagraph
+        // 2. Draw construction floor badge (e.g. "Tầng 5", "Hầm B1") cleanly above address.
+        if let floor = stamp.floor, !floor.isEmpty {
+            let floorFont = UIFont.systemFont(ofSize: shortEdge * 0.027, weight: .bold)
+            let floorAttrs: [NSAttributedString.Key: Any] = [
+                .font: floorFont,
+                .foregroundColor: UIColor.white,
+                .shadow: shadow
+            ]
+            let iconSize = shortEdge * 0.025
+            let iconGap = shortEdge * 0.010
+            let padH = shortEdge * 0.016
+            let padV = shortEdge * 0.008
+            let maxFloorTextW = max(80, maxTextWidth - padH * 2 - iconSize - iconGap)
+            let textSize = (floor as NSString).boundingRect(
+                with: CGSize(width: maxFloorTextW, height: floorFont.lineHeight * 1.4),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: floorAttrs,
+                context: nil
+            ).size
+
+            let badgeW = min(maxTextWidth, ceil(textSize.width) + iconSize + iconGap + padH * 2)
+            let badgeH = ceil(max(textSize.height, iconSize)) + padV * 2
+            let badgeY = bottomY - badgeH
+            let badgeRect = CGRect(x: margin, y: badgeY, width: badgeW, height: badgeH)
+
+            let bgPath = UIBezierPath(roundedRect: badgeRect, cornerRadius: badgeH * 0.28)
+            UIColor.black.withAlphaComponent(0.45).setFill()
+            bgPath.fill()
+            accentYellow.withAlphaComponent(0.85).setStroke()
+            bgPath.lineWidth = max(1.5, shortEdge * 0.0022)
+            bgPath.stroke()
+
+            if let bldg = UIImage(systemName: "building.2.fill")?
+                .withTintColor(accentYellow, renderingMode: .alwaysOriginal) {
+                let iconY = badgeY + (badgeH - iconSize) / 2
+                bldg.draw(in: CGRect(x: margin + padH, y: iconY, width: iconSize, height: iconSize))
+            }
+
+            let textX = margin + padH + iconSize + iconGap
+            let textY = badgeY + (badgeH - ceil(textSize.height)) / 2
+            (floor as NSString).draw(
+                in: CGRect(x: textX, y: textY, width: badgeW - (textX - margin) - padH + 2, height: ceil(textSize.height) + 2),
+                withAttributes: floorAttrs
+            )
+
+            bottomY = badgeY - shortEdge * 0.014
+        }
+
+        // 3. Draw Timemark time/date row: [Time] | [Date / Weekday]
+        if stamp.showDateTime {
+            let timeFormatter = DateFormatter()
+            timeFormatter.locale = Locale(identifier: "vi_VN")
+            timeFormatter.dateFormat = "HH:mm"
+            let timeStr = timeFormatter.string(from: stamp.date)
+
+            let dateFormatter = DateFormatter()
+            dateFormatter.locale = Locale(identifier: "vi_VN")
+            dateFormatter.dateFormat = "dd/MM/yyyy"
+            let dateStr = dateFormatter.string(from: stamp.date)
+
+            let weekdayFormatter = DateFormatter()
+            weekdayFormatter.locale = Locale(identifier: "vi_VN")
+            weekdayFormatter.dateFormat = "EEEE"
+            let weekdayStr = weekdayFormatter.string(from: stamp.date).capitalized
+
+            let timeFont = UIFont.monospacedDigitSystemFont(ofSize: shortEdge * 0.068, weight: .bold)
+            let dateFont = UIFont.systemFont(ofSize: shortEdge * 0.026, weight: .semibold)
+            let subFont = UIFont.systemFont(ofSize: shortEdge * 0.023, weight: .medium)
+
+            let timeAttrs: [NSAttributedString.Key: Any] = [
+                .font: timeFont,
+                .foregroundColor: UIColor.white,
+                .shadow: shadow
+            ]
+            let dateAttrs: [NSAttributedString.Key: Any] = [
+                .font: dateFont,
+                .foregroundColor: UIColor.white,
+                .shadow: shadow
+            ]
+            let subAttrs: [NSAttributedString.Key: Any] = [
+                .font: subFont,
+                .foregroundColor: UIColor.white.withAlphaComponent(0.9),
+                .shadow: shadow
             ]
 
-            let locationLine: String? = {
-                if let addr = stamp.address, !addr.isEmpty { return addr }
-                if let coord = stamp.coordinateText, !coord.isEmpty { return coord }
-                return nil
-            }()
+            let timeSize = (timeStr as NSString).size(withAttributes: timeAttrs)
+            let dateSize = (dateStr as NSString).size(withAttributes: dateAttrs)
+            let weekdaySize = (weekdayStr as NSString).size(withAttributes: subAttrs)
+            let rowHeight = max(timeSize.height, dateSize.height + weekdaySize.height)
+            let rowY = bottomY - rowHeight
 
-            var bottomY = pixelSize.height - margin
+            (timeStr as NSString).draw(at: CGPoint(x: margin, y: rowY + (rowHeight - timeSize.height) / 2), withAttributes: timeAttrs)
 
-            // 1. Draw location line at the very bottom (if enabled & available).
-            if let locationLine {
-                let pinSize = shortEdge * 0.027
-                let pinGap = shortEdge * 0.010
-                let textMaxW = max(100, maxTextWidth - pinSize - pinGap)
-                let locRect = (locationLine as NSString).boundingRect(
-                    with: CGSize(width: textMaxW, height: locFont.lineHeight * 2.4),
-                    options: [.usesLineFragmentOrigin, .usesFontLeading],
-                    attributes: locAttrs,
-                    context: nil
-                )
-                let locHeight = ceil(locRect.height)
-                let locY = bottomY - locHeight
+            let barX = margin + timeSize.width + shortEdge * 0.018
+            let barW = max(3, shortEdge * 0.0055)
+            let barH = rowHeight * 0.78
+            let barY = rowY + (rowHeight - barH) / 2
+            let barPath = UIBezierPath(roundedRect: CGRect(x: barX, y: barY, width: barW, height: barH), cornerRadius: barW / 2)
+            accentYellow.setFill()
+            barPath.fill()
 
-                if let pin = UIImage(systemName: "mappin.and.ellipse")?
-                    .withTintColor(accentYellow, renderingMode: .alwaysOriginal) {
-                    let pinY = locY + max(0, (locFont.lineHeight - pinSize) / 2)
-                    pin.draw(in: CGRect(x: margin, y: pinY, width: pinSize, height: pinSize))
-                }
-
-                (locationLine as NSString).draw(
-                    in: CGRect(x: margin + pinSize + pinGap, y: locY, width: textMaxW, height: locHeight + 4),
-                    withAttributes: locAttrs
-                )
-                bottomY = locY - shortEdge * 0.014
-            }
-
-            // 2. Draw construction floor badge (e.g. "Tầng 5", "Hầm B1") cleanly above address.
-            if let floor = stamp.floor, !floor.isEmpty {
-                let floorFont = UIFont.systemFont(ofSize: shortEdge * 0.027, weight: .bold)
-                let floorAttrs: [NSAttributedString.Key: Any] = [
-                    .font: floorFont,
-                    .foregroundColor: UIColor.white,
-                    .shadow: shadow
-                ]
-                let iconSize = shortEdge * 0.025
-                let iconGap = shortEdge * 0.010
-                let padH = shortEdge * 0.016
-                let padV = shortEdge * 0.008
-                let maxFloorTextW = max(80, maxTextWidth - padH * 2 - iconSize - iconGap)
-                let textSize = (floor as NSString).boundingRect(
-                    with: CGSize(width: maxFloorTextW, height: floorFont.lineHeight * 1.4),
-                    options: [.usesLineFragmentOrigin, .usesFontLeading],
-                    attributes: floorAttrs,
-                    context: nil
-                ).size
-
-                let badgeW = min(maxTextWidth, ceil(textSize.width) + iconSize + iconGap + padH * 2)
-                let badgeH = ceil(max(textSize.height, iconSize)) + padV * 2
-                let badgeY = bottomY - badgeH
-                let badgeRect = CGRect(x: margin, y: badgeY, width: badgeW, height: badgeH)
-
-                let bgPath = UIBezierPath(roundedRect: badgeRect, cornerRadius: badgeH * 0.28)
-                UIColor.black.withAlphaComponent(0.45).setFill()
-                bgPath.fill()
-                accentYellow.withAlphaComponent(0.85).setStroke()
-                bgPath.lineWidth = max(1.5, shortEdge * 0.0022)
-                bgPath.stroke()
-
-                if let bldg = UIImage(systemName: "building.2.fill")?
-                    .withTintColor(accentYellow, renderingMode: .alwaysOriginal) {
-                    let iconY = badgeY + (badgeH - iconSize) / 2
-                    bldg.draw(in: CGRect(x: margin + padH, y: iconY, width: iconSize, height: iconSize))
-                }
-
-                let textX = margin + padH + iconSize + iconGap
-                let textY = badgeY + (badgeH - ceil(textSize.height)) / 2
-                (floor as NSString).draw(
-                    in: CGRect(x: textX, y: textY, width: badgeW - (textX - margin) - padH + 2, height: ceil(textSize.height) + 2),
-                    withAttributes: floorAttrs
-                )
-
-                bottomY = badgeY - shortEdge * 0.014
-            }
-
-            // 3. Draw Timemark time/date row: [Time] | [Date / Weekday]
-            if stamp.showDateTime {
-                let timeFormatter = DateFormatter()
-                timeFormatter.locale = Locale(identifier: "vi_VN")
-                timeFormatter.dateFormat = "HH:mm"
-                let timeStr = timeFormatter.string(from: stamp.date)
-
-                let dateFormatter = DateFormatter()
-                dateFormatter.locale = Locale(identifier: "vi_VN")
-                dateFormatter.dateFormat = "dd/MM/yyyy"
-                let dateStr = dateFormatter.string(from: stamp.date)
-
-                let weekdayFormatter = DateFormatter()
-                weekdayFormatter.locale = Locale(identifier: "vi_VN")
-                weekdayFormatter.dateFormat = "EEEE"
-                let weekdayStr = weekdayFormatter.string(from: stamp.date).capitalized
-
-                let timeFont = UIFont.monospacedDigitSystemFont(ofSize: shortEdge * 0.068, weight: .bold)
-                let dateFont = UIFont.systemFont(ofSize: shortEdge * 0.026, weight: .semibold)
-                let subFont = UIFont.systemFont(ofSize: shortEdge * 0.023, weight: .medium)
-
-                let timeAttrs: [NSAttributedString.Key: Any] = [
-                    .font: timeFont,
-                    .foregroundColor: UIColor.white,
-                    .shadow: shadow
-                ]
-                let dateAttrs: [NSAttributedString.Key: Any] = [
-                    .font: dateFont,
-                    .foregroundColor: UIColor.white,
-                    .shadow: shadow
-                ]
-                let subAttrs: [NSAttributedString.Key: Any] = [
-                    .font: subFont,
-                    .foregroundColor: UIColor.white.withAlphaComponent(0.9),
-                    .shadow: shadow
-                ]
-
-                let timeSize = (timeStr as NSString).size(withAttributes: timeAttrs)
-                let dateSize = (dateStr as NSString).size(withAttributes: dateAttrs)
-                let weekdaySize = (weekdayStr as NSString).size(withAttributes: subAttrs)
-                let rowHeight = max(timeSize.height, dateSize.height + weekdaySize.height)
-                let rowY = bottomY - rowHeight
-
-                (timeStr as NSString).draw(at: CGPoint(x: margin, y: rowY + (rowHeight - timeSize.height) / 2), withAttributes: timeAttrs)
-
-                let barX = margin + timeSize.width + shortEdge * 0.018
-                let barW = max(3, shortEdge * 0.0055)
-                let barH = rowHeight * 0.78
-                let barY = rowY + (rowHeight - barH) / 2
-                let barPath = UIBezierPath(roundedRect: CGRect(x: barX, y: barY, width: barW, height: barH), cornerRadius: barW / 2)
-                accentYellow.setFill()
-                barPath.fill()
-
-                let rightX = barX + barW + shortEdge * 0.018
-                let stackH = dateSize.height + weekdaySize.height + shortEdge * 0.003
-                let stackY = rowY + (rowHeight - stackH) / 2
-                (dateStr as NSString).draw(at: CGPoint(x: rightX, y: stackY), withAttributes: dateAttrs)
-                (weekdayStr as NSString).draw(at: CGPoint(x: rightX, y: stackY + dateSize.height + shortEdge * 0.003), withAttributes: subAttrs)
-            }
+            let rightX = barX + barW + shortEdge * 0.018
+            let stackH = dateSize.height + weekdaySize.height + shortEdge * 0.003
+            let stackY = rowY + (rowHeight - stackH) / 2
+            (dateStr as NSString).draw(at: CGPoint(x: rightX, y: stackY), withAttributes: dateAttrs)
+            (weekdayStr as NSString).draw(at: CGPoint(x: rightX, y: stackY + dateSize.height + shortEdge * 0.003), withAttributes: subAttrs)
         }
     }
 }

@@ -99,6 +99,12 @@ struct DriveView: View {
                     }
 
                     NavigationLink {
+                        StorageDetailView()
+                    } label: {
+                        Label("Bộ nhớ trên máy", systemImage: "internaldrive")
+                    }
+
+                    NavigationLink {
                         AdvancedSettingsView()
                     } label: {
                         Label("Cấu hình", systemImage: "gearshape")
@@ -282,6 +288,74 @@ struct RenewalDetailView: View {
 
     private func formatDate(_ date: Date) -> String {
         Self.dateFormatter.string(from: date)
+    }
+}
+
+private struct StorageDetailView: View {
+    @EnvironmentObject private var store: MayStore
+
+    @State private var breakdown: LocalStorageBreakdown? = nil
+    @State private var isClearing = false
+
+    var body: some View {
+        List {
+            Section {
+                if let b = breakdown {
+                    LabeledContent("Tổng dung lượng trên máy", value: MayConstants.formatBytes(b.totalBytes))
+                        .fontWeight(.semibold)
+                    LabeledContent("Đang chờ tải lên Drive", value: MayConstants.formatBytes(b.pendingBytes))
+                    LabeledContent("Bộ nhớ đệm & file tạm", value: MayConstants.formatBytes(b.clearableBytes))
+                    LabeledContent("Ảnh thu nhỏ (Thumbnail)", value: MayConstants.formatBytes(b.thumbnailBytes))
+                } else {
+                    HStack {
+                        Text("Đang kiểm tra…")
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        ProgressView().controlSize(.small)
+                    }
+                }
+            } footer: {
+                Text("Ảnh và video gốc sẽ tự xóa khỏi iPhone ngay sau khi tải lên Google Drive thành công.")
+            }
+
+            Section {
+                Toggle("Chế độ siêu nhẹ (chỉ lưu trên Drive)", isOn: Binding(
+                    get: { store.config.lightStorageMode },
+                    set: { enabled in
+                        store.setLightStorageMode(enabled)
+                        Task { breakdown = await store.storageBreakdown() }
+                    }
+                ))
+            } footer: {
+                Text("Khi bật, app không lưu bản ảnh nét trên bộ nhớ máy sau khi đã sao lưu lên Drive (chỉ giữ ảnh thu nhỏ rất nhẹ).")
+            }
+
+            Section {
+                Button(role: .destructive) {
+                    guard !isClearing else { return }
+                    isClearing = true
+                    Task {
+                        breakdown = await store.clearLocalCache()
+                        isClearing = false
+                    }
+                } label: {
+                    HStack {
+                        Text("Dọn bộ nhớ đệm ngay")
+                        Spacer()
+                        if isClearing {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                }
+                .disabled(isClearing || (breakdown?.clearableBytes ?? 0) == 0)
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("Bộ nhớ trên máy")
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            breakdown = await store.storageBreakdown()
+        }
     }
 }
 

@@ -257,13 +257,13 @@ struct LibraryView: View {
             Button {
                 showPhotoPicker = true
             } label: {
-                Label("Chọn từ thư viện", systemImage: "photo.on.rectangle")
+                Label("Chọn ảnh & video", systemImage: "photo.on.rectangle")
             }
 
             Button {
                 store.openCamera()
             } label: {
-                Label("Chụp ảnh", systemImage: "camera")
+                Label("Chụp ảnh / Quay video", systemImage: "camera")
             }
 
             Divider()

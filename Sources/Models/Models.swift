@@ -51,6 +51,7 @@ struct PhotoJob: Codable, Identifiable, Equatable, Sendable {
     var route: String?
     var created: TimeInterval
     var size: Int64
+    var duration: Double? = nil
     var file: String?
     var folder: String?
     var label: String?
@@ -62,6 +63,10 @@ struct PhotoJob: Codable, Identifiable, Equatable, Sendable {
     var isUploaded: Bool {
         if let file, !file.isEmpty { return true }
         return false
+    }
+
+    var isVideo: Bool {
+        type.lowercased().hasPrefix("video/")
     }
 
     var driveFileURL: URL? {
@@ -87,11 +92,13 @@ struct AppConfig: Codable, Equatable {
     var timemarkCustomAddress: String = ""
     var timemarkSavedAddresses: [String] = []
     var timemarkFloor: String = ""
+    var lightStorageMode: Bool = true
 
     enum CodingKeys: String, CodingKey {
         case albums, album, drives, target, googleClientID, renewalReminderEnabled
         case timemarkEnabled, timemarkShowDateTime, timemarkShowLocation
         case timemarkUseCustomAddress, timemarkCustomAddress, timemarkSavedAddresses, timemarkFloor
+        case lightStorageMode
     }
 
     init() {}
@@ -111,6 +118,7 @@ struct AppConfig: Codable, Equatable {
         timemarkCustomAddress = try c.decodeIfPresent(String.self, forKey: .timemarkCustomAddress) ?? ""
         timemarkSavedAddresses = try c.decodeIfPresent([String].self, forKey: .timemarkSavedAddresses) ?? []
         timemarkFloor = try c.decodeIfPresent(String.self, forKey: .timemarkFloor) ?? ""
+        lightStorageMode = try c.decodeIfPresent(Bool.self, forKey: .lightStorageMode) ?? true
     }
 }
 

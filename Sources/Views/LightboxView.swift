@@ -1,3 +1,5 @@
+import AVFoundation
+import AVKit
 import SwiftUI
 import UIKit
 
@@ -41,15 +43,25 @@ struct LightboxView: View {
 
             TabView(selection: $currentId) {
                 ForEach(items) { job in
-                    LightboxPhotoPage(
-                        job: job,
-                        onSingleTap: {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                showChrome.toggle()
-                            }
-                        },
-                        onDismiss: { dismiss() }
-                    )
+                    Group {
+                        if job.isVideo {
+                            LightboxVideoPage(
+                                job: job,
+                                isActive: job.id == currentId,
+                                onDismiss: { dismiss() }
+                            )
+                        } else {
+                            LightboxPhotoPage(
+                                job: job,
+                                onSingleTap: {
+                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                        showChrome.toggle()
+                                    }
+                                },
+                                onDismiss: { dismiss() }
+                            )
+                        }
+                    }
                     .tag(job.id)
                 }
             }
@@ -105,9 +117,9 @@ struct LightboxView: View {
             Button("Hủy", role: .cancel) {}
         } message: {
             if let job = currentJob, job.isUploaded {
-                Text("Ảnh sẽ được chuyển vào Thùng rác trên Google Drive và xóa khỏi ứng dụng.")
+                Text("Mục này sẽ được chuyển vào Thùng rác trên Google Drive và xóa khỏi ứng dụng.")
             } else {
-                Text("Ảnh đang chờ tải lên sẽ bị xóa khỏi máy.")
+                Text("Mục đang chờ tải lên sẽ bị xóa khỏi máy.")
             }
         }
     }
@@ -226,15 +238,16 @@ struct LightboxView: View {
                 Spacer()
 
                 Button {
-                    if let job = currentJob {
+                    if let job = currentJob, !job.isVideo {
                         editingJob = job
                     }
                 } label: {
                     Image(systemName: "pencil.tip.crop.circle")
                         .font(.system(size: 19))
                         .frame(width: 44, height: 36)
+                        .opacity((currentJob?.isVideo ?? false) ? 0.28 : 1.0)
                 }
-                .disabled(currentJob == nil)
+                .disabled(currentJob == nil || (currentJob?.isVideo ?? false))
 
                 Spacer()
 
@@ -445,6 +458,150 @@ private struct LightboxPhotoPage: View {
         } catch {
             loadError = true
             isLoading = false
+        }
+    }
+}
+
+private struct LightboxVideoPage: View {
+    @EnvironmentObject private var store: MayStore
+    let job: PhotoJob
+    let isActive: Bool
+    let onDismiss: () -> Void
+
+    @State private var player: AVPlayer? = nil
+    @State private var tempFileURL: URL? = nil
+    @State private var isLoading = false
+    @State private var needsAuth = false
+    @State private var loadError = ""
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            if let player {
+                NativeVideoPlayerView(player: player)
+                    .padding(.top, 56)
+                    .padding(.bottom, 108)
+            } else {
+                if let thumb = store.cachedThumbnail(for: job.id) {
+                    Image(uiImage: thumb)
+                        .resizable()
+                        .scaledToFit()
+                        .opacity(0.6)
+                }
+
+                if isLoading {
+                    VStack(spacing: 10) {
+                        ProgressView()
+                            .tint(.white)
+                        Text("Đang tải video từ Drive…")
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(.white.opacity(0.85))
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 12)
+                    .background(.ultraThinMaterial, in: Capsule())
+                } else if needsAuth {
+                    Button("Đăng nhập lại") {
+                        let acc = store.account(id: job.route)
+                        onDismiss()
+                        store.signIn(expected: acc)
+                    }
+                    .buttonStyle(.borderedProminent)
+                } else if !loadError.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "video.slash")
+                            .font(.largeTitle)
+                            .foregroundColor(.secondary)
+                        Text(loadError)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        Button("Thử lại") {
+                            Task { await loadVideo() }
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                } else {
+                    Button {
+                        Task { await loadVideo() }
+                    } label: {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 28))
+                            .foregroundColor(.white)
+                            .frame(width: 68, height: 68)
+                            .background(.ultraThinMaterial, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .task(id: job.id) {
+            if isActive && player == nil {
+                await loadVideo()
+            }
+        }
+        .onChange(of: isActive) { active in
+            if !active {
+                player?.pause()
+            } else if player == nil && !isLoading {
+                Task { await loadVideo() }
+            }
+        }
+        .onDisappear {
+            cleanupPlayer()
+        }
+    }
+
+    private func loadVideo() async {
+        guard !isLoading, player == nil else { return }
+        isLoading = true
+        needsAuth = false
+        loadError = ""
+
+        do {
+            let prepared = try await store.prepareVideoPlaybackURL(for: job)
+            if prepared.isTemporary {
+                tempFileURL = prepared.url
+            }
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            try? AVAudioSession.sharedInstance().setActive(true)
+            let avPlayer = AVPlayer(url: prepared.url)
+            player = avPlayer
+            if isActive {
+                avPlayer.play()
+            }
+        } catch let err as MayError where err.code == .auth {
+            needsAuth = true
+        } catch {
+            loadError = "Không tải được video."
+        }
+        isLoading = false
+    }
+
+    private func cleanupPlayer() {
+        player?.pause()
+        player = nil
+        if let url = tempFileURL {
+            try? FileManager.default.removeItem(at: url)
+            tempFileURL = nil
+        }
+    }
+}
+
+private struct NativeVideoPlayerView: UIViewControllerRepresentable {
+    let player: AVPlayer
+
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
+        let vc = AVPlayerViewController()
+        vc.player = player
+        vc.showsPlaybackControls = true
+        vc.videoGravity = .resizeAspect
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {
+        if uiViewController.player !== player {
+            uiViewController.player = player
         }
     }
 }

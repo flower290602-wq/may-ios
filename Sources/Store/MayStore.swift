@@ -70,6 +70,14 @@ final class MayStore: ObservableObject {
         self.displayImageCache.totalCostLimit = 64 * 1024 * 1024
         self.provisioningInfo = ProvisioningService.readEmbeddedProfile()
         rebuildJobIndexes()
+        if loadedConfig.lightStorageMode {
+            let storeRef = self.store
+            Task.detached(priority: .background) {
+                storeRef.clearDisplayCacheAndTemp()
+            }
+        } else {
+            store.cleanTemporaryFiles()
+        }
 
         startNetworkMonitoring()
         Task {
@@ -176,7 +184,39 @@ final class MayStore: ObservableObject {
         persistConfig()
     }
 
-    /// Queues rapid shots from the built-in camera without blocking or dropping frames.
+    func setLightStorageMode(_ enabled: Bool) {
+        config.lightStorageMode = enabled
+        persistConfig()
+        if enabled {
+            store.clearDisplayCacheAndTemp()
+            notify("Đã bật chế độ siêu nhẹ: chỉ lưu ảnh/video gốc trên Drive.")
+        } else {
+            notify("Đã bật bộ đệm xem nhanh (tối đa 40 MB).")
+        }
+    }
+
+    func storageBreakdown() async -> LocalStorageBreakdown {
+        let storeRef = self.store
+        return await Task.detached(priority: .utility) {
+            storeRef.calculateStorageBreakdown()
+        }.value
+    }
+
+    func clearLocalCache() async -> LocalStorageBreakdown {
+        let storeRef = self.store
+        recentOriginals.removeAll()
+        recentOrder.removeAll()
+        recentBytes = 0
+        displayImageCache.removeAllObjects()
+        let updated = await Task.detached(priority: .userInitiated) {
+            storeRef.clearDisplayCacheAndTemp()
+            return storeRef.calculateStorageBreakdown()
+        }.value
+        notify("Đã dọn bộ nhớ đệm trên iPhone.")
+        return updated
+    }
+
+    /// Queues rapid shots or recorded videos from the built-in camera without blocking or dropping frames.
     func enqueueCapturedFile(_ file: PickedMediaFile, album: String? = nil) {
         let targetAlbum = album ?? config.album
         cameraImportQueue.append((file, targetAlbum))
@@ -195,6 +235,7 @@ final class MayStore: ObservableObject {
             while !self.cameraImportQueue.isEmpty {
                 let (picked, targetAlbum) = self.cameraImportQueue.removeFirst()
                 let targetDrive = self.config.target
+                let lightMode = self.config.lightStorageMode
                 let sanitizedName = MediaService.sanitizeFilename(
                     picked.suggestedName,
                     fallbackExt: MediaService.preferredExtension(for: picked.mimeType)
@@ -203,12 +244,18 @@ final class MayStore: ObservableObject {
                     try? FileManager.default.removeItem(at: picked.tempURL)
                     continue
                 }
+                let isVideo = MediaService.isVideoMime(mimeType)
                 do {
-                    let result = try await Task.detached(priority: .userInitiated) {
+                    let result = try await Task.detached(priority: .userInitiated) { () throws -> (String, Int64, Data?, Data?, Double?) in
                         let (hash, size) = try MediaService.hashAndSize(of: picked.tempURL)
-                        let thumbData = MediaService.makeThumbnailData(from: picked.tempURL)
-                        let displayData = MediaService.makeDisplayData(from: picked.tempURL)
-                        return (hash, size, thumbData, displayData)
+                        if isVideo {
+                            let (thumb, dur) = MediaService.makeVideoThumbnailAndDuration(from: picked.tempURL)
+                            return (hash, size, thumb, nil, dur)
+                        } else {
+                            let thumb = MediaService.makeThumbnailData(from: picked.tempURL)
+                            let disp = lightMode ? nil : MediaService.makeDisplayData(from: picked.tempURL)
+                            return (hash, size, thumb, disp, nil)
+                        }
                     }.value
 
                     let hash = result.0
@@ -248,6 +295,7 @@ final class MayStore: ObservableObject {
                         route: nil,
                         created: Date().timeIntervalSince1970 * 1000,
                         size: size,
+                        duration: result.4,
                         file: nil,
                         folder: nil,
                         label: nil,
@@ -659,18 +707,26 @@ final class MayStore: ObservableObject {
                     continue
                 }
 
+                let isVideo = MediaService.isVideoMime(mimeType)
+                let lightMode = config.lightStorageMode
                 do {
-                    let result = try await Task.detached(priority: .userInitiated) {
+                    let result = try await Task.detached(priority: .userInitiated) { () throws -> (String, Int64, Data?, Data?, Double?) in
                         let (hash, size) = try MediaService.hashAndSize(of: picked.tempURL)
-                        let thumbData = MediaService.makeThumbnailData(from: picked.tempURL)
-                        let displayData = MediaService.makeDisplayData(from: picked.tempURL)
-                        return (hash, size, thumbData, displayData)
+                        if isVideo {
+                            let (thumb, dur) = MediaService.makeVideoThumbnailAndDuration(from: picked.tempURL)
+                            return (hash, size, thumb, nil, dur)
+                        } else {
+                            let thumb = MediaService.makeThumbnailData(from: picked.tempURL)
+                            let disp = lightMode ? nil : MediaService.makeDisplayData(from: picked.tempURL)
+                            return (hash, size, thumb, disp, nil)
+                        }
                     }.value
 
                     let hash = result.0
                     let size = result.1
                     let thumbData = result.2
                     let displayData = result.3
+                    let duration = result.4
 
                     guard size > 0 else {
                         try? FileManager.default.removeItem(at: picked.tempURL)
@@ -717,6 +773,7 @@ final class MayStore: ObservableObject {
                         route: nil,
                         created: Date().timeIntervalSince1970 * 1000,
                         size: size,
+                        duration: duration,
                         file: nil,
                         folder: nil,
                         label: nil,
@@ -738,11 +795,11 @@ final class MayStore: ObservableObject {
             }
 
             if skipped > 0 {
-                notify("Đã bỏ qua \(skipped) ảnh trùng, rỗng hoặc sai định dạng.")
+                notify("Đã bỏ qua \(skipped) mục trùng, rỗng hoặc sai định dạng.")
             } else if !hasAnySignedInDrive {
-                notify("Ảnh đang chờ trên máy. Kết nối Drive để sao lưu.")
+                notify("Đang chờ trên máy. Kết nối Drive để sao lưu.")
             } else {
-                notify("Đã thêm \(total) ảnh vào hàng đợi.")
+                notify("Đã thêm \(total) mục vào hàng đợi.")
             }
         }
     }
@@ -904,7 +961,7 @@ final class MayStore: ObservableObject {
         if let thumbImg = prepared.5 {
             thumbCache.setObject(thumbImg, forKey: jobId as NSString, cost: MediaService.imageByteCost(thumbImg))
         }
-        if let displayData = prepared.4 {
+        if !config.lightStorageMode, let displayData = prepared.4 {
             store.saveDisplayData(displayData, for: jobId)
         }
         if let dispImg = prepared.6 {
@@ -1103,6 +1160,9 @@ final class MayStore: ObservableObject {
             job.issue = ""
             updateJob(job)
             store.deletePendingFile(for: job.id)
+            if config.lightStorageMode || job.isVideo {
+                store.deleteDisplayImage(for: job.id)
+            }
             return
         }
 
@@ -1166,6 +1226,7 @@ final class MayStore: ObservableObject {
                     route: account.id,
                     created: photo.created,
                     size: photo.size,
+                    duration: photo.duration,
                     file: photo.fileId,
                     folder: photo.folderId,
                     label: account.label,
@@ -1212,6 +1273,7 @@ final class MayStore: ObservableObject {
             guard let self else { return }
             for job in targets {
                 if Task.isCancelled { return }
+                if job.isVideo { continue }
                 if self.displayImageCache.object(forKey: job.id as NSString) != nil { continue }
                 _ = try? await self.loadDisplayImage(for: job)
             }
@@ -1228,6 +1290,7 @@ final class MayStore: ObservableObject {
 
         let jobId = job.id
         let isUploaded = job.isUploaded
+        let lightMode = config.lightStorageMode
         let storeRef = self.store
 
         let task = Task<UIImage, Error> { [weak self] in
@@ -1239,7 +1302,7 @@ final class MayStore: ObservableObject {
                 if FileManager.default.fileExists(atPath: pendingURL.path) {
                     let decoded: (UIImage?, Data?) = await Task.detached(priority: .userInitiated) {
                         let img = MediaService.decodeForDisplay(fileURL: pendingURL, maxPixelSize: 2048)
-                        let disp = storeRef.loadDisplayData(for: jobId) == nil
+                        let disp = (!lightMode && storeRef.loadDisplayData(for: jobId) == nil)
                             ? MediaService.makeDisplayData(from: pendingURL)
                             : nil
                         return (img, disp)
@@ -1254,7 +1317,7 @@ final class MayStore: ObservableObject {
                 }
             }
 
-            // 2. Cached 1600px Retina display copy on flash (~3-5ms load, razor sharp on iPhone!).
+            // 2. Cached 1600px Retina display copy on flash (when not in light storage mode).
             let diskImage: UIImage? = await Task.detached(priority: .userInitiated) {
                 guard let data = storeRef.loadDisplayData(for: jobId) else { return nil }
                 return MediaService.decodeForDisplay(data: data)
@@ -1264,11 +1327,11 @@ final class MayStore: ObservableObject {
                 return diskImage
             }
 
-            // 3. Download full original from Drive, persist 1600px Retina copy + thumb for instant future opens.
+            // 3. Download full original from Drive; only persist display cache on disk if lightStorageMode is OFF.
             let originalData = try await self.fetchOriginalData(for: job, cacheForViewing: true)
             let decoded: (UIImage?, Data?, Data?) = await Task.detached(priority: .userInitiated) {
                 let img = MediaService.decodeForDisplay(data: originalData)
-                let disp = MediaService.makeDisplayData(from: originalData)
+                let disp = lightMode ? nil : MediaService.makeDisplayData(from: originalData)
                 let thumb = storeRef.loadThumbnailData(for: jobId) == nil
                     ? MediaService.makeThumbnailData(from: originalData)
                     : nil
@@ -1299,9 +1362,50 @@ final class MayStore: ObservableObject {
         return try await task.value
     }
 
+    /// Returns a playable local URL for a video (instant if pending; streamed to temporary file from Drive if uploaded).
+    /// Caller should remove the returned URL if `isTemporary == true` when closing the player.
+    func prepareVideoPlaybackURL(for job: PhotoJob) async throws -> (url: URL, isTemporary: Bool) {
+        if !job.isUploaded {
+            let localURL = store.pendingFileURL(for: job.id)
+            if FileManager.default.fileExists(atPath: localURL.path) {
+                // AVPlayer requires a recognized video path extension to open files cleanly.
+                let ext = MediaService.preferredExtension(for: job.type)
+                let tempURL = store.makeTemporaryPlaybackURL(extension: ext)
+                if FileManager.default.fileExists(atPath: tempURL.path) {
+                    try? FileManager.default.removeItem(at: tempURL)
+                }
+                do {
+                    try FileManager.default.linkItem(at: localURL, to: tempURL)
+                } catch {
+                    try FileManager.default.copyItem(at: localURL, to: tempURL)
+                }
+                return (tempURL, true)
+            }
+        }
+
+        guard let fileId = job.file,
+              let acc = account(id: job.route),
+              isSignedIn(acc) else {
+            throw MayError(.auth)
+        }
+        let clientID = effectiveClientID
+        guard !clientID.isEmpty else { throw MayError(.config) }
+
+        let ext = MediaService.preferredExtension(for: job.type)
+        let tempURL = store.makeTemporaryPlaybackURL(extension: ext)
+        try await drive.downloadFileToURL(account: acc, clientID: clientID, fileId: fileId, destinationURL: tempURL)
+        return (tempURL, true)
+    }
+
     func prepareShareURL(for job: PhotoJob) async -> URL? {
         if !job.isUploaded {
             return store.makeTemporaryCopyForSharing(job: job)
+        }
+        if job.isVideo {
+            if let prepared = try? await prepareVideoPlaybackURL(for: job) {
+                return prepared.url
+            }
+            return nil
         }
         if let data = try? await fetchOriginalData(for: job, cacheForViewing: true) {
             return store.writeTemporaryFileForSharing(data: data, name: job.name)
@@ -1322,7 +1426,9 @@ final class MayStore: ObservableObject {
 
         let jobId = job.id
         let isUploaded = job.isUploaded
+        let isVideo = job.isVideo
         let storeRef = self.store
+        let clientID = effectiveClientID
 
         let task = Task<UIImage?, Never> { [weak self] in
             guard let self else { return nil }
@@ -1340,7 +1446,10 @@ final class MayStore: ObservableObject {
             if !isUploaded {
                 let pendingURL = storeRef.pendingFileURL(for: jobId)
                 let generated: (Data?, UIImage?) = await Task.detached(priority: .utility) {
-                    guard let thumbData = MediaService.makeThumbnailData(from: pendingURL) else { return (nil, nil) }
+                    let thumbData: Data? = isVideo
+                        ? MediaService.makeVideoThumbnailAndDuration(from: pendingURL).thumbData
+                        : MediaService.makeThumbnailData(from: pendingURL)
+                    guard let thumbData else { return (nil, nil) }
                     return (thumbData, MediaService.decodeForDisplay(data: thumbData))
                 }.value
                 if let thumbData = generated.0, let img = generated.1 {
@@ -1351,23 +1460,31 @@ final class MayStore: ObservableObject {
                 return nil
             }
 
-            // 2. Uploaded photo without a local thumbnail yet: fetch original from Drive, save BOTH thumb & Retina copy.
+            // 2. Uploaded item without local thumbnail: fetch lightweight Drive thumbnail (~20 KB) first!
+            if let fileId = job.file, let acc = self.account(id: job.route), self.isSignedIn(acc), !clientID.isEmpty,
+               let remoteThumb = try? await self.drive.downloadThumbnailData(account: acc, clientID: clientID, fileId: fileId),
+               let img = await Task.detached(priority: .utility, operation: { MediaService.decodeForDisplay(data: remoteThumb) }).value {
+                storeRef.saveThumbnailData(remoteThumb, for: jobId)
+                self.thumbCache.setObject(img, forKey: jobId as NSString, cost: MediaService.imageByteCost(img))
+                return img
+            }
+
+            // Never download a huge original video just to render a grid thumbnail.
+            if isVideo { return nil }
+
+            // 3. Fallback for photos whose Drive thumbnail isn't ready yet.
             guard let data = try? await self.fetchOriginalData(for: job, cacheForViewing: false) else {
                 return nil
             }
-            let generated: (Data?, Data?, UIImage?) = await Task.detached(priority: .utility) {
+            let generated: (Data?, UIImage?) = await Task.detached(priority: .utility) {
                 let thumb = MediaService.makeThumbnailData(from: data)
-                let disp = MediaService.makeDisplayData(from: data)
                 let img = thumb.flatMap { MediaService.decodeForDisplay(data: $0) }
-                return (thumb, disp, img)
+                return (thumb, img)
             }.value
-            guard let thumbData = generated.0, let img = generated.2 else { return nil }
+            guard let thumbData = generated.0, let img = generated.1 else { return nil }
 
             if self.jobs.contains(where: { $0.id == jobId }) && self.account(id: job.route) != nil {
                 storeRef.saveThumbnailData(thumbData, for: jobId)
-                if let disp = generated.1 {
-                    storeRef.saveDisplayData(disp, for: jobId)
-                }
             }
             self.thumbCache.setObject(img, forKey: jobId as NSString, cost: MediaService.imageByteCost(img))
             return img

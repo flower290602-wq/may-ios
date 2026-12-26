@@ -12,7 +12,7 @@ struct PhotoLibraryPicker: UIViewControllerRepresentable {
 
     func makeUIViewController(context: Context) -> PHPickerViewController {
         var config = PHPickerConfiguration(photoLibrary: .shared())
-        config.filter = .images
+        config.filter = .any(of: [.images, .videos])
         config.selectionLimit = 0
         config.preferredAssetRepresentationMode = .current
         let picker = PHPickerViewController(configuration: config)
@@ -24,7 +24,13 @@ struct PhotoLibraryPicker: UIViewControllerRepresentable {
 
     final class Coordinator: NSObject, PHPickerViewControllerDelegate {
         private let onPicked: ([PickedMediaFile]) -> Void
-        private static let preferredTypeIds = [
+        private static let preferredVideoTypeIds = [
+            "public.mpeg-4",
+            "com.apple.quicktime-movie",
+            "com.apple.m4v-video",
+            UTType.movie.identifier
+        ]
+        private static let preferredImageTypeIds = [
             "public.heic",
             "public.heif",
             "com.adobe.raw-image",
@@ -50,17 +56,24 @@ struct PhotoLibraryPicker: UIViewControllerRepresentable {
 
             for (index, result) in results.enumerated() {
                 let provider = result.itemProvider
-                let chosenType = Self.preferredTypeIds.first(where: { provider.hasItemConformingToTypeIdentifier($0) })
-                    ?? UTType.image.identifier
-                guard provider.hasItemConformingToTypeIdentifier(chosenType) else { continue }
+                let chosenType: String?
+                if provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier) {
+                    chosenType = Self.preferredVideoTypeIds.first(where: { provider.hasItemConformingToTypeIdentifier($0) })
+                        ?? UTType.movie.identifier
+                } else {
+                    chosenType = Self.preferredImageTypeIds.first(where: { provider.hasItemConformingToTypeIdentifier($0) })
+                }
+                guard let chosenType, provider.hasItemConformingToTypeIdentifier(chosenType) else { continue }
+                let isVideoType = (chosenType == UTType.movie.identifier || Self.preferredVideoTypeIds.contains(chosenType))
 
                 group.enter()
                 provider.loadFileRepresentation(forTypeIdentifier: chosenType) { tempURL, _ in
                     defer { group.leave() }
                     guard let tempURL else { return }
 
+                    let fallbackMime = MediaService.mimeType(for: chosenType) ?? (isVideoType ? "video/mp4" : "image/jpeg")
                     let ext = tempURL.pathExtension.isEmpty
-                        ? MediaService.preferredExtension(for: MediaService.mimeType(for: chosenType) ?? "image/jpeg")
+                        ? MediaService.preferredExtension(for: fallbackMime)
                         : tempURL.pathExtension.lowercased()
                     let copiedURL = FileManager.default.temporaryDirectory
                         .appendingPathComponent("may_pick_\(UUID().uuidString).\(ext)")
@@ -80,8 +93,8 @@ struct PhotoLibraryPicker: UIViewControllerRepresentable {
                     }
                     let mime = MediaService.resolveMimeType(
                         filename: fullName,
-                        fallback: MediaService.mimeType(for: chosenType)
-                    ) ?? "image/jpeg"
+                        fallback: fallbackMime
+                    ) ?? fallbackMime
 
                     let picked = PickedMediaFile(tempURL: copiedURL, suggestedName: fullName, mimeType: mime)
                     syncQueue.sync {

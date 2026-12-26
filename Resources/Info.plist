@@ -25,11 +25,13 @@
 	<key>MayGoogleClientID</key>
 	<string></string>
 	<key>NSCameraUsageDescription</key>
-	<string>Mây cần quyền máy ảnh để chụp ảnh mới và sao lưu lên Google Drive của bạn.</string>
+	<string>Mây cần quyền máy ảnh để chụp ảnh, quay video và sao lưu lên Google Drive của bạn.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>Mây cần vị trí để ghi địa điểm lên ảnh chụp khi bật dấu ngày giờ (Timemark).</string>
+	<string>Mây cần vị trí để ghi địa điểm lên ảnh và video khi bật dấu ngày giờ (Timemark).</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Mây cần quyền micro để thu âm thanh khi bạn quay video lưu lên Google Drive.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Mây cần quyền truy cập thư viện ảnh để chọn ảnh bạn muốn sao lưu lên Google Drive.</string>
+	<string>Mây cần quyền truy cập thư viện để chọn ảnh và video bạn muốn sao lưu lên Google Drive.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
