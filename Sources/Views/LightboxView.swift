@@ -867,8 +867,10 @@ private final class VideoPageViewController: UIViewController, LightboxItemPage 
                     guard let self else { return }
                     if item.status == .readyToPlay {
                         self.thumbView.isHidden = true
+                        self.player?.playImmediately(atRate: 1.0)
                     } else if item.status == .failed {
                         self.spinner.stopAnimating()
+                        self.hasPreparedStream = false
                     }
                 }
             }
@@ -887,7 +889,7 @@ private final class VideoPageViewController: UIViewController, LightboxItemPage 
                 }
             }
 
-            avPlayer.play()
+            avPlayer.playImmediately(atRate: 1.0)
         } catch let err as MayError where err.code == .auth {
             spinner.stopAnimating()
             reauthButton.isHidden = false

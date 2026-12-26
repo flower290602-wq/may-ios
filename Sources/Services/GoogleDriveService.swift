@@ -110,6 +110,7 @@ actor GoogleDriveService {
     private var grants: [String: AccessGrant] = [:]
     private var renewingTasks: [String: Task<AccessGrant, Error>] = [:]
     private var folderTasks: [String: Task<String, Error>] = [:]
+    private var thumbnailLinks: [String: String] = [:]
 
     private let isoWithFraction: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
@@ -618,8 +619,11 @@ actor GoogleDriveService {
     }
 
     /// Fetches a fast Drive-generated Retina preview (~150-250 KB at 1600px) for near-instant Lightbox loading.
-    /// Falls back cleanly to nil so callers can download the original file when needed.
+    /// Uses cached thumbnailLink when available (1 CDN hop ~120ms!), refreshing metadata if expired.
     func downloadDisplayPreviewData(account: DriveAccount, clientID: String, fileId: String, maxEdge: Int = 1600) async throws -> Data? {
+        if let cached = thumbnailLinks[fileId], let data = try? await fetchThumbnailLink(cached, account: account, clientID: clientID, maxEdge: maxEdge) {
+            return data
+        }
         guard let encoded = fileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
               let metaURL = URL(string: "\(apiBase)/files/\(encoded)?fields=thumbnailLink") else {
             return nil
@@ -629,6 +633,11 @@ actor GoogleDriveService {
         guard let rawLink = meta.thumbnailLink, !rawLink.isEmpty else {
             return nil
         }
+        thumbnailLinks[fileId] = rawLink
+        return try await fetchThumbnailLink(rawLink, account: account, clientID: clientID, maxEdge: maxEdge)
+    }
+
+    private func fetchThumbnailLink(_ rawLink: String, account: DriveAccount, clientID: String, maxEdge: Int) async throws -> Data? {
         let upgraded: String
         if let range = rawLink.range(of: #"=s\d+$"#, options: .regularExpression) {
             upgraded = rawLink.replacingCharacters(in: range, with: "=s\(maxEdge)")
@@ -642,6 +651,10 @@ actor GoogleDriveService {
 
     /// Fetches a lightweight Drive-generated thumbnail (~15-30 KB) without downloading full photos or videos.
     func downloadThumbnailData(account: DriveAccount, clientID: String, fileId: String) async throws -> Data? {
+        if let cached = thumbnailLinks[fileId], let thumbURL = URL(string: cached),
+           let (data, _) = try? await callDrive(account: account, clientID: clientID, url: thumbURL), !data.isEmpty {
+            return data
+        }
         guard let encoded = fileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
               let metaURL = URL(string: "\(apiBase)/files/\(encoded)?fields=thumbnailLink") else {
             return nil
@@ -652,6 +665,7 @@ actor GoogleDriveService {
               let thumbURL = URL(string: rawLink) else {
             return nil
         }
+        thumbnailLinks[fileId] = rawLink
         let (thumbData, _) = try await callDrive(account: account, clientID: clientID, url: thumbURL)
         return thumbData.isEmpty ? nil : thumbData
     }
@@ -728,7 +742,7 @@ actor GoogleDriveService {
                 URLQueryItem(name: "q", value: "trashed = false and (mimeType contains 'image/' or mimeType contains 'video/')"),
                 URLQueryItem(name: "spaces", value: "drive"),
                 URLQueryItem(name: "pageSize", value: "200"),
-                URLQueryItem(name: "fields", value: "nextPageToken,files(id,name,parents,size,mimeType,createdTime,sha256Checksum,videoMediaMetadata(durationMillis),appProperties)")
+                URLQueryItem(name: "fields", value: "nextPageToken,files(id,name,parents,size,mimeType,createdTime,sha256Checksum,thumbnailLink,videoMediaMetadata(durationMillis),appProperties)")
             ]
             if let filePageToken {
                 items.append(URLQueryItem(name: "pageToken", value: filePageToken))
@@ -742,6 +756,9 @@ actor GoogleDriveService {
                       let folderId = file.parents?.first(where: { byFolder[$0] != nil }),
                       let album = byFolder[folderId] else {
                     continue
+                }
+                if let link = file.thumbnailLink, !link.isEmpty {
+                    thumbnailLinks[fileId] = link
                 }
                 let hash = file.sha256Checksum ?? file.appProperties?["mayHash"] ?? ""
                 let created = parseDate(file.createdTime)
