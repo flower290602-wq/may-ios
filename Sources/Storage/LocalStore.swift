@@ -203,15 +203,25 @@ final class LocalStore: @unchecked Sendable {
     func makeTemporaryCopyForSharing(job: PhotoJob) -> URL? {
         let source = pendingFileURL(for: job.id)
         guard fm.fileExists(atPath: source.path) else { return nil }
-        let safeName = job.name.isEmpty ? "IMG.jpg" : job.name
+        return makeTemporaryCopyForSharing(from: source, name: job.name)
+    }
+
+    func makeTemporaryCopyForSharing(from source: URL, name: String) -> URL? {
+        guard fm.fileExists(atPath: source.path) else { return nil }
+        let safeName = name.isEmpty ? "IMG.jpg" : name
         let tempDir = fm.temporaryDirectory.appendingPathComponent("MayShare-\(UUID().uuidString)", isDirectory: true)
         try? fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
         let dest = tempDir.appendingPathComponent(safeName)
         do {
-            try fm.copyItem(at: source, to: dest)
+            try fm.linkItem(at: source, to: dest)
             return dest
         } catch {
-            return nil
+            do {
+                try fm.copyItem(at: source, to: dest)
+                return dest
+            } catch {
+                return nil
+            }
         }
     }
 

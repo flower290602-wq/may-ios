@@ -293,6 +293,9 @@ private final class CameraSessionController: NSObject, @unchecked Sendable {
                 if connection.isVideoStabilizationSupported {
                     connection.preferredVideoStabilizationMode = .auto
                 }
+                if self.movieOutput.availableVideoCodecTypes.contains(.hevc) {
+                    self.movieOutput.setOutputSettings([AVVideoCodecKey: AVVideoCodecType.hevc], for: connection)
+                }
             }
 
             if enableTorch {

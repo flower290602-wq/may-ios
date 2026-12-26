@@ -82,9 +82,9 @@ private struct DriveGenerateIdsResponse: Decodable {
 }
 
 private final class UploadProgressDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    private let onProgress: @Sendable (Int64, Int64) -> Void
+    private let onProgress: (@Sendable (Int64, Int64) -> Void)?
 
-    init(onProgress: @escaping @Sendable (Int64, Int64) -> Void) {
+    init(onProgress: (@Sendable (Int64, Int64) -> Void)? = nil) {
         self.onProgress = onProgress
     }
 
@@ -95,7 +95,18 @@ private final class UploadProgressDelegate: NSObject, URLSessionTaskDelegate, @u
         totalBytesSent: Int64,
         totalBytesExpectedToSend: Int64
     ) {
-        onProgress(totalBytesSent, totalBytesExpectedToSend)
+        onProgress?(totalBytesSent, totalBytesExpectedToSend)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        // Never treat Google Drive's HTTP 308 Resume Incomplete as a redirect.
+        completionHandler(nil)
     }
 }
 
@@ -105,12 +116,15 @@ actor GoogleDriveService {
     private let apiBase = "https://www.googleapis.com/drive/v3"
     private let uploadBase = "https://www.googleapis.com/upload/drive/v3/files"
     private let fileFields = "id,size,sha256Checksum,parents,trashed"
+    private static let resumableChunkSize: Int64 = 16 * 1024 * 1024 // 16 MB (exact multiple of 256 KiB)
 
     private let session: URLSession
+    private let uploadSession: URLSession
     private var grants: [String: AccessGrant] = [:]
     private var renewingTasks: [String: Task<AccessGrant, Error>] = [:]
     private var folderTasks: [String: Task<String, Error>] = [:]
     private var thumbnailLinks: [String: String] = [:]
+    private var idPoolByAccount: [String: [String]] = [:]
 
     private let isoWithFraction: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
@@ -126,12 +140,24 @@ actor GoogleDriveService {
 
     private init() {
         let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 180
+        cfg.timeoutIntervalForRequest = 120
         cfg.timeoutIntervalForResource = 1800
+        cfg.httpMaximumConnectionsPerHost = 6
         cfg.waitsForConnectivity = true
         cfg.urlCache = nil
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         self.session = URLSession(configuration: cfg)
+
+        let upCfg = URLSessionConfiguration.default
+        upCfg.timeoutIntervalForRequest = 120
+        upCfg.timeoutIntervalForResource = 3600
+        upCfg.httpMaximumConnectionsPerHost = 6
+        upCfg.waitsForConnectivity = true
+        upCfg.allowsExpensiveNetworkAccess = true
+        upCfg.allowsConstrainedNetworkAccess = true
+        upCfg.urlCache = nil
+        upCfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        self.uploadSession = URLSession(configuration: upCfg)
     }
 
     func primeGrant(_ grant: AccessGrant) {
@@ -163,6 +189,7 @@ actor GoogleDriveService {
     func expire(accountId: String) {
         grants.removeValue(forKey: accountId)
         KeychainStore.shared.deleteGrant(for: accountId)
+        idPoolByAccount.removeValue(forKey: accountId)
         let prefix = "\(accountId):"
         folderTasks = folderTasks.filter { !$0.key.hasPrefix(prefix) }
     }
@@ -345,10 +372,10 @@ actor GoogleDriveService {
         request.setValue("Bearer \(grant.token)", forHTTPHeaderField: "Authorization")
         request.setValue(mimeType, forHTTPHeaderField: "Content-Type")
 
-        let delegate = onProgress.map { UploadProgressDelegate(onProgress: $0) }
+        let delegate = UploadProgressDelegate(onProgress: onProgress)
         let (data, response): (Data, URLResponse)
         do {
-            (data, response) = try await session.upload(for: request, fromFile: fileURL, delegate: delegate)
+            (data, response) = try await uploadSession.upload(for: request, fromFile: fileURL, delegate: delegate)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -488,91 +515,396 @@ actor GoogleDriveService {
         return DriveUploadReceipt(fileId: fileId, folderId: folder)
     }
 
+    private func nextRemoteFileId(account: DriveAccount, clientID: String) async throws -> String {
+        if var pool = idPoolByAccount[account.id], let reused = pool.popLast() {
+            idPoolByAccount[account.id] = pool
+            return reused
+        }
+        let genURL = URL(string: "\(apiBase)/files/generateIds?count=50&space=drive")!
+        let (data, _) = try await callDrive(account: account, clientID: clientID, url: genURL)
+        let decoded = try JSONDecoder().decode(DriveGenerateIdsResponse.self, from: data)
+        guard var ids = decoded.ids, let first = ids.popLast(), !first.isEmpty else {
+            throw MayError(.drive)
+        }
+        idPoolByAccount[account.id] = ids
+        return first
+    }
+
+    private enum ResumableProbeResult {
+        case incomplete(nextOffset: Int64)
+        case completed(DriveFileMetadata)
+        case expired
+    }
+
+    private func queryResumableStatus(
+        account: DriveAccount,
+        clientID: String,
+        uploadURL: URL,
+        totalSize: Int64
+    ) async throws -> ResumableProbeResult {
+        var retriedAuth = false
+        while true {
+            let grant = try await freshGrant(for: account, clientID: clientID)
+            var req = URLRequest(url: uploadURL)
+            req.httpMethod = "PUT"
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            req.setValue("Bearer \(grant.token)", forHTTPHeaderField: "Authorization")
+            req.setValue("bytes */\(totalSize)", forHTTPHeaderField: "Content-Range")
+
+            let delegate = UploadProgressDelegate(onProgress: nil)
+            let (data, response): (Data, URLResponse)
+            do {
+                (data, response) = try await uploadSession.upload(for: req, from: Data(), delegate: delegate)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw MayError(.drive)
+            }
+
+            guard let http = response as? HTTPURLResponse else {
+                throw MayError(.drive)
+            }
+
+            if http.statusCode == 308 {
+                let next = parseUploadedRangeEnd(from: http).map { $0 + 1 } ?? 0
+                return .incomplete(nextOffset: max(0, min(totalSize, next)))
+            }
+            if (200...299).contains(http.statusCode) {
+                let meta = try JSONDecoder().decode(DriveFileMetadata.self, from: data)
+                return .completed(meta)
+            }
+            if http.statusCode == 404 || http.statusCode == 410 {
+                return .expired
+            }
+            if http.statusCode == 401 && !retriedAuth && account.remembered {
+                retriedAuth = true
+                _ = try await renew(accountId: account.id, clientID: clientID)
+                continue
+            }
+            try handleHTTPStatus(http.statusCode, data: data, grant: grant)
+            return .expired
+        }
+    }
+
+    private func parseUploadedRangeEnd(from response: HTTPURLResponse) -> Int64? {
+        guard let raw = response.value(forHTTPHeaderField: "Range") else { return nil }
+        guard let dash = raw.lastIndex(of: "-") else { return nil }
+        let tail = String(raw[raw.index(after: dash)...]).trimmingCharacters(in: .whitespaces)
+        return Int64(tail)
+    }
+
+    nonisolated private static func readFileChunk(url: URL, offset: Int64, length: Int) throws -> Data {
+        try autoreleasepool {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            try handle.seek(toOffset: UInt64(offset))
+            return try handle.read(upToCount: length) ?? Data()
+        }
+    }
+
+    private func uploadFileInChunks(
+        account: DriveAccount,
+        clientID: String,
+        uploadURL: URL,
+        mimeType: String,
+        fileURL: URL,
+        totalSize: Int64,
+        startOffset: Int64,
+        onProgress: (@Sendable (Int64, Int64) -> Void)?
+    ) async throws -> DriveFileMetadata {
+        var offset = startOffset
+        var transientRetries = 0
+        onProgress?(offset, totalSize)
+
+        while offset < totalSize {
+            try Task.checkCancellation()
+            let remaining = totalSize - offset
+            let chunkLen = Int(min(Self.resumableChunkSize, remaining))
+            let chunkOffset = offset
+
+            let chunkData: Data = try await Task.detached(priority: .userInitiated) {
+                try Self.readFileChunk(url: fileURL, offset: chunkOffset, length: chunkLen)
+            }.value
+
+            guard !chunkData.isEmpty else {
+                throw MayError(.file, "Không đọc được dữ liệu video trên máy.")
+            }
+
+            let chunkEnd = chunkOffset + Int64(chunkData.count) - 1
+            let grant = try await freshGrant(for: account, clientID: clientID)
+
+            var req = URLRequest(url: uploadURL)
+            req.httpMethod = "PUT"
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            req.setValue("Bearer \(grant.token)", forHTTPHeaderField: "Authorization")
+            req.setValue(mimeType, forHTTPHeaderField: "Content-Type")
+            req.setValue("bytes \(chunkOffset)-\(chunkEnd)/\(totalSize)", forHTTPHeaderField: "Content-Range")
+
+            let delegate = UploadProgressDelegate { sent, _ in
+                let totalSent = min(totalSize, chunkOffset + sent)
+                onProgress?(totalSent, totalSize)
+            }
+
+            let data: Data
+            let response: URLResponse
+            do {
+                (data, response) = try await uploadSession.upload(for: req, from: chunkData, delegate: delegate)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                transientRetries += 1
+                guard transientRetries <= 3 else {
+                    throw MayError(.drive)
+                }
+                try? await Task.sleep(nanoseconds: UInt64(transientRetries) * 1_500_000_000)
+                if let probe = try? await queryResumableStatus(
+                    account: account,
+                    clientID: clientID,
+                    uploadURL: uploadURL,
+                    totalSize: totalSize
+                ) {
+                    switch probe {
+                    case .incomplete(let nextOffset):
+                        offset = nextOffset
+                        onProgress?(offset, totalSize)
+                    case .completed(let meta):
+                        onProgress?(totalSize, totalSize)
+                        return meta
+                    case .expired:
+                        throw MayError(.drive, status: 410)
+                    }
+                }
+                continue
+            }
+
+            guard let http = response as? HTTPURLResponse else {
+                throw MayError(.drive)
+            }
+
+            if http.statusCode == 308 {
+                transientRetries = 0
+                if let lastByte = parseUploadedRangeEnd(from: http) {
+                    offset = max(chunkOffset, min(totalSize, lastByte + 1))
+                } else {
+                    offset = chunkEnd + 1
+                }
+                onProgress?(offset, totalSize)
+                continue
+            }
+
+            if (200...299).contains(http.statusCode) {
+                onProgress?(totalSize, totalSize)
+                return try JSONDecoder().decode(DriveFileMetadata.self, from: data)
+            }
+
+            if http.statusCode == 401 && account.remembered {
+                _ = try await renew(accountId: account.id, clientID: clientID)
+                let probe = try await queryResumableStatus(
+                    account: account,
+                    clientID: clientID,
+                    uploadURL: uploadURL,
+                    totalSize: totalSize
+                )
+                switch probe {
+                case .incomplete(let nextOffset):
+                    offset = nextOffset
+                    continue
+                case .completed(let meta):
+                    onProgress?(totalSize, totalSize)
+                    return meta
+                case .expired:
+                    throw MayError(.drive, status: 410)
+                }
+            }
+
+            if http.statusCode == 404 || http.statusCode == 410 {
+                throw MayError(.drive, status: http.statusCode)
+            }
+
+            if (http.statusCode == 429 || (500...599).contains(http.statusCode)) && transientRetries < 3 {
+                transientRetries += 1
+                try? await Task.sleep(nanoseconds: UInt64(transientRetries) * 2_000_000_000)
+                let probe = try await queryResumableStatus(
+                    account: account,
+                    clientID: clientID,
+                    uploadURL: uploadURL,
+                    totalSize: totalSize
+                )
+                switch probe {
+                case .incomplete(let nextOffset):
+                    offset = nextOffset
+                    continue
+                case .completed(let meta):
+                    onProgress?(totalSize, totalSize)
+                    return meta
+                case .expired:
+                    throw MayError(.drive, status: 410)
+                }
+            }
+
+            try handleHTTPStatus(http.statusCode, data: data, grant: grant)
+        }
+
+        // Edge case: loop exited because offset == totalSize without 200 (verify via status probe).
+        let finalProbe = try await queryResumableStatus(
+            account: account,
+            clientID: clientID,
+            uploadURL: uploadURL,
+            totalSize: totalSize
+        )
+        if case .completed(let meta) = finalProbe {
+            return meta
+        }
+        throw MayError(.drive)
+    }
+
     func sendImage(
         account: DriveAccount,
         clientID: String,
         job: PhotoJob,
         fileURL: URL,
         onRemoteAllocated: @Sendable (String, String) async -> Void,
+        onUploadSessionChanged: @Sendable (String?) async -> Void = { _ in },
         onProgress: (@Sendable (Int64, Int64) -> Void)? = nil
     ) async throws -> DriveUploadReceipt {
-        // 1. Recover from lost upload acknowledgement before creating another file.
-        if let remoteId = job.remoteId, !remoteId.isEmpty,
-           let remoteFolder = job.remoteFolder, !remoteFolder.isEmpty,
-           let encodedId = remoteId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
-           let checkURL = URL(string: "\(apiBase)/files/\(encodedId)?fields=\(fileFields)") {
-            do {
-                let (data, _) = try await callDrive(account: account, clientID: clientID, url: checkURL)
-                let meta = try JSONDecoder().decode(DriveFileMetadata.self, from: data)
-                return try verifyReceipt(job: job, file: meta, folder: remoteFolder)
-            } catch let err as MayError where err.status == 404 {
-                // File was never finalized on Drive, proceed with upload.
+        let totalSize = job.size
+        var uploadURL: URL? = nil
+        var resumeOffset: Int64 = 0
+        var resolvedFolder: String? = job.remoteFolder
+        var resolvedRemoteId: String? = job.remoteId
+
+        // 1. Resume an existing chunked upload session from the exact saved byte offset!
+        if let savedRaw = job.uploadURL, !savedRaw.isEmpty,
+           let savedURL = URL(string: savedRaw),
+           savedURL.scheme?.lowercased() == "https",
+           savedURL.host?.lowercased() == "www.googleapis.com",
+           let existingFolder = job.remoteFolder, !existingFolder.isEmpty,
+           let existingRemoteId = job.remoteId, !existingRemoteId.isEmpty {
+            if let probe = try? await queryResumableStatus(
+                account: account,
+                clientID: clientID,
+                uploadURL: savedURL,
+                totalSize: totalSize
+            ) {
+                switch probe {
+                case .completed(let meta):
+                    await onUploadSessionChanged(nil)
+                    return try verifyReceipt(job: job, file: meta, folder: existingFolder)
+                case .incomplete(let nextOffset):
+                    uploadURL = savedURL
+                    resumeOffset = nextOffset
+                    resolvedFolder = existingFolder
+                    resolvedRemoteId = existingRemoteId
+                case .expired:
+                    await onUploadSessionChanged(nil)
+                }
             }
         }
 
-        // 2. Check for an existing duplicate with the same SHA-256 in the target album folder.
-        let folder = try await albumFolderId(account: account, clientID: clientID, albumName: job.album)
-        let dupQuery = "\(driveQuoted(folder)) in parents and appProperties has { key='mayHash' and value=\(driveQuoted(job.hash)) }"
-        if let previous = try await findDriveFile(account: account, clientID: clientID, query: dupQuery, fields: fileFields) {
-            return try verifyReceipt(job: job, file: previous, folder: folder)
-        }
+        // 2. If no active resumable session, recover lost ack / dedup / initiate fresh resumable session.
+        if uploadURL == nil {
+            if let remoteId = job.remoteId, !remoteId.isEmpty,
+               let remoteFolder = job.remoteFolder, !remoteFolder.isEmpty,
+               let encodedId = remoteId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+               let checkURL = URL(string: "\(apiBase)/files/\(encodedId)?fields=\(fileFields)") {
+                do {
+                    let (data, _) = try await callDrive(account: account, clientID: clientID, url: checkURL)
+                    let meta = try JSONDecoder().decode(DriveFileMetadata.self, from: data)
+                    return try verifyReceipt(job: job, file: meta, folder: remoteFolder)
+                } catch let err as MayError where err.status == 404 {
+                    // File was never finalized on Drive, proceed with upload.
+                }
+            }
 
-        // 3. Allocate a deterministic remote file ID if we don't already have one.
-        let remoteId: String
-        if let existingId = job.remoteId, !existingId.isEmpty {
-            remoteId = existingId
-        } else {
-            let genURL = URL(string: "\(apiBase)/files/generateIds?count=1&space=drive")!
-            let (data, _) = try await callDrive(account: account, clientID: clientID, url: genURL)
-            let decoded = try JSONDecoder().decode(DriveGenerateIdsResponse.self, from: data)
-            guard let id = decoded.ids?.first, !id.isEmpty else {
+            let folder = try await albumFolderId(account: account, clientID: clientID, albumName: job.album)
+            let dupQuery = "\(driveQuoted(folder)) in parents and appProperties has { key='mayHash' and value=\(driveQuoted(job.hash)) }"
+            if let previous = try await findDriveFile(account: account, clientID: clientID, query: dupQuery, fields: fileFields) {
+                return try verifyReceipt(job: job, file: previous, folder: folder)
+            }
+
+            let remoteId: String
+            if let existingId = job.remoteId, !existingId.isEmpty {
+                remoteId = existingId
+            } else {
+                remoteId = try await nextRemoteFileId(account: account, clientID: clientID)
+            }
+
+            resolvedFolder = folder
+            resolvedRemoteId = remoteId
+            await onRemoteAllocated(remoteId, folder)
+
+            let startURL = URL(string: "\(uploadBase)?uploadType=resumable&fields=\(fileFields)")!
+            let metadata: [String: Any] = [
+                "id": remoteId,
+                "name": job.name,
+                "parents": [folder],
+                "mimeType": job.type,
+                "appProperties": ["mayHash": job.hash]
+            ]
+            let metaBody = try JSONSerialization.data(withJSONObject: metadata)
+            let (_, startResp) = try await callDrive(
+                account: account,
+                clientID: clientID,
+                url: startURL,
+                method: "POST",
+                headers: [
+                    "Content-Type": "application/json; charset=UTF-8",
+                    "X-Upload-Content-Type": job.type,
+                    "X-Upload-Content-Length": String(totalSize)
+                ],
+                body: metaBody
+            )
+
+            guard let location = startResp.value(forHTTPHeaderField: "Location"),
+                  let freshURL = URL(string: location),
+                  freshURL.scheme?.lowercased() == "https",
+                  freshURL.host?.lowercased() == "www.googleapis.com" else {
                 throw MayError(.drive)
             }
-            remoteId = id
+            uploadURL = freshURL
+            resumeOffset = 0
+            if totalSize > Self.resumableChunkSize {
+                await onUploadSessionChanged(freshURL.absoluteString)
+            }
         }
 
-        await onRemoteAllocated(remoteId, folder)
-
-        // 4. Initiate resumable upload session.
-        let startURL = URL(string: "\(uploadBase)?uploadType=resumable&fields=\(fileFields)")!
-        let metadata: [String: Any] = [
-            "id": remoteId,
-            "name": job.name,
-            "parents": [folder],
-            "mimeType": job.type,
-            "appProperties": ["mayHash": job.hash]
-        ]
-        let metaBody = try JSONSerialization.data(withJSONObject: metadata)
-        let (_, startResp) = try await callDrive(
-            account: account,
-            clientID: clientID,
-            url: startURL,
-            method: "POST",
-            headers: [
-                "Content-Type": "application/json; charset=UTF-8",
-                "X-Upload-Content-Type": job.type,
-                "X-Upload-Content-Length": String(job.size)
-            ],
-            body: metaBody
-        )
-
-        guard let location = startResp.value(forHTTPHeaderField: "Location"),
-              let uploadURL = URL(string: location),
-              uploadURL.scheme?.lowercased() == "https",
-              uploadURL.host?.lowercased() == "www.googleapis.com" else {
+        guard let finalUploadURL = uploadURL,
+              let folder = resolvedFolder,
+              let remoteId = resolvedRemoteId else {
             throw MayError(.drive)
         }
 
-        // 5. Stream file directly from disk to Google Drive.
-        let (resultData, _) = try await callDriveUploadFile(
-            account: account,
-            clientID: clientID,
-            url: uploadURL,
-            mimeType: job.type,
-            fileURL: fileURL,
-            onProgress: onProgress
-        )
-        let uploaded = try JSONDecoder().decode(DriveFileMetadata.self, from: resultData)
+        // 3. Fast single-shot PUT for files <= 16 MB; resilient 16 MB chunked resume for large videos!
+        let uploaded: DriveFileMetadata
+        do {
+            if totalSize <= Self.resumableChunkSize && resumeOffset == 0 {
+                let (resultData, _) = try await callDriveUploadFile(
+                    account: account,
+                    clientID: clientID,
+                    url: finalUploadURL,
+                    mimeType: job.type,
+                    fileURL: fileURL,
+                    onProgress: onProgress
+                )
+                uploaded = try JSONDecoder().decode(DriveFileMetadata.self, from: resultData)
+            } else {
+                uploaded = try await uploadFileInChunks(
+                    account: account,
+                    clientID: clientID,
+                    uploadURL: finalUploadURL,
+                    mimeType: job.type,
+                    fileURL: fileURL,
+                    totalSize: totalSize,
+                    startOffset: resumeOffset,
+                    onProgress: onProgress
+                )
+            }
+        } catch let err as MayError where err.status == 404 || err.status == 410 || err.code == .full {
+            await onUploadSessionChanged(nil)
+            throw err
+        }
+
+        await onUploadSessionChanged(nil)
         guard uploaded.id == remoteId else {
             throw MayError(.file)
         }

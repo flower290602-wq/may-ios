@@ -128,7 +128,10 @@ struct AlbumDetailView: View {
                         Text("Album trống")
                             .font(.headline)
                         Button("Thêm ảnh") {
-                            showPhotoPicker = true
+                            Task {
+                                await PhotoLibraryPicker.ensurePhotoAccessIfNeeded()
+                                showPhotoPicker = true
+                            }
                         }
                         .buttonStyle(.borderedProminent)
                     }
@@ -258,7 +261,10 @@ struct AlbumDetailView: View {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Menu {
                         Button {
-                            showPhotoPicker = true
+                            Task {
+                                await PhotoLibraryPicker.ensurePhotoAccessIfNeeded()
+                                showPhotoPicker = true
+                            }
                         } label: {
                             Label("Chọn ảnh & video", systemImage: "photo.on.rectangle")
                         }
@@ -291,8 +297,11 @@ struct AlbumDetailView: View {
                 onProgress: { status in
                     store.setPickingStatus(status)
                 },
-                onPicked: { files, failed in
-                    store.handlePickedResult(files, failedCount: failed, album: albumName)
+                onItemReady: { item in
+                    store.enqueuePickedLibraryItem(item, album: albumName)
+                },
+                onBatchDone: { ready, failed in
+                    store.handlePickBatchCompleted(readyCount: ready, failedCount: failed)
                 }
             )
         }

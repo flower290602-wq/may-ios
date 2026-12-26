@@ -83,7 +83,7 @@ struct PhotoThumbnailView: View {
     private var statusSymbol: (name: String, bg: Color)? {
         if job.isUploaded { return nil }
         if !job.error.isEmpty { return ("exclamationmark", MayTheme.danger) }
-        if store.activeUploadJobId == job.id { return ("arrow.up", MayTheme.accent) }
+        if store.isUploading(job.id) { return ("arrow.up", MayTheme.accent) }
         return ("clock", Color.black.opacity(0.55))
     }
 }

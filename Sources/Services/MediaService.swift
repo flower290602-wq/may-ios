@@ -124,7 +124,7 @@ enum MediaService {
 
         var hasher = SHA256()
         var totalSize: Int64 = 0
-        let chunkSize = 1_048_576
+        let chunkSize = 4_194_304
 
         while true {
             let chunk: Data = try autoreleasepool {

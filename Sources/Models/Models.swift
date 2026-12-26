@@ -57,6 +57,8 @@ struct PhotoJob: Codable, Identifiable, Equatable, Sendable {
     var label: String?
     var remoteId: String?
     var remoteFolder: String?
+    var assetId: String? = nil
+    var uploadURL: String? = nil
     var error: String
     var issue: String
 
@@ -75,6 +77,22 @@ struct PhotoJob: Codable, Identifiable, Equatable, Sendable {
             return nil
         }
         return URL(string: "https://drive.google.com/open?id=\(encoded)")
+    }
+}
+
+struct UploadProgressInfo: Equatable, Sendable {
+    var bytesSent: Int64
+    var totalBytes: Int64
+    var bytesPerSecond: Double
+    var stage: String = ""
+
+    var fraction: Double {
+        guard totalBytes > 0 else { return 0 }
+        return min(1.0, max(0.0, Double(bytesSent) / Double(totalBytes)))
+    }
+
+    var percent: Int {
+        Int(round(fraction * 100))
     }
 }
 
@@ -231,6 +249,14 @@ enum MayConstants {
             return String(format: "%.1f MB", n / 1_048_576)
         }
         return "\(Int(ceil(n / 1024))) KB"
+    }
+
+    static func formatSpeed(_ bytesPerSecond: Double) -> String {
+        guard bytesPerSecond.isFinite, bytesPerSecond > 1024 else { return "" }
+        if bytesPerSecond >= 1_048_576 {
+            return String(format: "%.1f MB/s", bytesPerSecond / 1_048_576)
+        }
+        return "\(Int(round(bytesPerSecond / 1024))) KB/s"
     }
 
     static func driveFolderURL(id: String) -> URL? {

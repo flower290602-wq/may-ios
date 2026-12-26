@@ -14,8 +14,8 @@ final class MayStore: ObservableObject {
     @Published private(set) var uploadedJobs: [PhotoJob] = []
     @Published private(set) var jobsByAlbum: [String: [PhotoJob]] = [:]
     @Published var selectedTab: AppTab = .home
-    @Published var activeUploadJobId: String? = nil
-    @Published var activeUploadProgress: Double = 0
+    @Published var activeUploadJobIds: Set<String> = []
+    @Published var uploadProgressById: [String: UploadProgressInfo] = [:]
     @Published var pickingStatus: String = ""
     @Published var importingStatus: String = ""
     @Published var paused: Bool = false
@@ -28,6 +28,8 @@ final class MayStore: ObservableObject {
 
     private var cameraImportQueue: [(PickedMediaFile, String)] = []
     private var isDrainingCameraQueue = false
+    private var pickedItemQueue: [(PickedLibraryItem, String)] = []
+    private var isDrainingPickedQueue = false
 
     private let store = LocalStore.shared
     private let drive = GoogleDriveService.shared
@@ -35,11 +37,31 @@ final class MayStore: ObservableObject {
     private let pathMonitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "com.may.network.monitor")
 
-    private var isPumping = false
+    private var activeVideoJobId: String? = nil
+    private var activePhotoJobIds: Set<String> = []
+    private var uploadSpeedTrackers: [String: (lastTime: TimeInterval, lastBytes: Int64, emaBps: Double)] = [:]
+    private var retainedUploadAssets: [String: AVURLAsset] = [:]
     private var uploadBgTask: UIBackgroundTaskIdentifier = .invalid
     private var scanningAccounts: Set<String> = []
     private var toastTask: Task<Void, Never>?
     private var signedInIds: Set<String> = []
+
+    var activeUploadJobId: String? {
+        activeVideoJobId ?? activePhotoJobIds.first ?? activeUploadJobIds.first
+    }
+
+    var activeUploadProgress: Double {
+        guard let id = activeUploadJobId else { return 0 }
+        return uploadProgressById[id]?.fraction ?? 0
+    }
+
+    func isUploading(_ jobId: String) -> Bool {
+        activeUploadJobIds.contains(jobId)
+    }
+
+    func uploadInfo(for jobId: String) -> UploadProgressInfo? {
+        uploadProgressById[jobId]
+    }
 
     // Thumbnail in-memory cache + deduplication.
     private let thumbCache = NSCache<NSString, UIImage>()
@@ -673,10 +695,18 @@ final class MayStore: ObservableObject {
     var activeActivityText: String {
         if !pickingStatus.isEmpty { return pickingStatus }
         if !importingStatus.isEmpty { return importingStatus }
-        if activeUploadJobId != nil {
-            let pct = Int(round(activeUploadProgress * 100))
-            if pct > 0 && pct < 100 {
-                return "Đang tải lên · \(pct)%"
+        if let primaryId = activeUploadJobId {
+            if let info = uploadProgressById[primaryId] {
+                if !info.stage.isEmpty {
+                    return info.stage
+                }
+                let speed = MayConstants.formatSpeed(info.bytesPerSecond)
+                if info.percent > 0 && info.percent < 100 {
+                    if !speed.isEmpty {
+                        return "Đang tải lên · \(info.percent)% · \(speed)"
+                    }
+                    return "Đang tải lên · \(info.percent)%"
+                }
             }
             return "Đang tải lên · còn \(pendingJobs.count)"
         }
@@ -687,66 +717,119 @@ final class MayStore: ObservableObject {
         pickingStatus = status
     }
 
-    func handlePickedResult(_ files: [PickedMediaFile], failedCount: Int, album: String? = nil) {
-        pickingStatus = ""
-        if files.isEmpty {
-            if failedCount > 0 {
-                notify("Không đọc được video/ảnh từ Thư viện (nếu đang lưu trên iCloud hãy kiểm tra mạng).")
+    /// Streams each picked photo/video into the Library & Upload Queue IMMEDIATELY (zero-copy for Photos videos!).
+    func enqueuePickedLibraryItem(_ item: PickedLibraryItem, album: String? = nil) {
+        let targetAlbum = album ?? config.album
+        switch item {
+        case .directVideoAsset(let assetId, let suggestedName, let mimeType, let fileSize, let duration, let thumbData):
+            let targetDrive = config.target
+            let sanitizedName = MediaService.sanitizeFilename(
+                suggestedName,
+                fallbackExt: MediaService.preferredExtension(for: mimeType)
+            )
+            let resolvedMime = MediaService.resolveMimeType(filename: sanitizedName, fallback: mimeType) ?? "video/quicktime"
+            let jobId = "asset:\(assetId)@\(targetAlbum)@\(targetDrive)"
+
+            let isDuplicate = jobs.contains { existing in
+                existing.id == jobId ||
+                (existing.assetId == assetId &&
+                 existing.album == targetAlbum &&
+                 (targetDrive == "auto" || existing.target == targetDrive || existing.route == targetDrive))
             }
-            return
+            guard !isDuplicate else { return }
+
+            if let thumbData {
+                store.saveThumbnailData(thumbData, for: jobId)
+                Task.detached(priority: .userInitiated) { [weak self] in
+                    let decoded = MediaService.decodeForDisplay(data: thumbData, maxPixelSize: 380)
+                    guard let img = decoded else { return }
+                    await MainActor.run {
+                        self?.thumbCache.setObject(img, forKey: jobId as NSString, cost: MediaService.imageByteCost(img))
+                    }
+                }
+            }
+
+            let newJob = PhotoJob(
+                id: jobId,
+                name: sanitizedName,
+                type: resolvedMime,
+                hash: "",
+                album: targetAlbum,
+                target: targetDrive,
+                route: nil,
+                created: Date().timeIntervalSince1970 * 1000,
+                size: fileSize,
+                duration: duration,
+                file: nil,
+                folder: nil,
+                label: nil,
+                remoteId: nil,
+                remoteFolder: nil,
+                assetId: assetId,
+                uploadURL: nil,
+                error: "",
+                issue: ""
+            )
+
+            jobs.insert(newJob, at: 0)
+            persistJobs()
+            pump()
+
+        case .pickedFile:
+            pickedItemQueue.append((item, targetAlbum))
+            drainPickedQueueIfNeeded()
         }
-        importPickedFiles(files, album: album, preFailedCount: failedCount)
     }
 
-    func importPickedFiles(_ files: [PickedMediaFile], album: String? = nil, preFailedCount: Int = 0) {
-        guard !files.isEmpty else { return }
-        guard importingStatus.isEmpty else {
-            notify("Chờ nhận hết đợt ảnh hiện tại.")
-            for file in files {
-                try? FileManager.default.removeItem(at: file.tempURL)
-            }
-            return
+    func handlePickBatchCompleted(readyCount: Int, failedCount: Int) {
+        pickingStatus = ""
+        if readyCount == 0 && failedCount > 0 {
+            notify("Không đọc được video/ảnh từ Thư viện (nếu đang lưu trên iCloud hãy kiểm tra mạng).")
+        } else if failedCount > 0 {
+            notify("Đã thêm \(readyCount) mục · \(failedCount) mục không đọc được.")
+        } else if readyCount > 0 && !hasAnySignedInDrive {
+            notify("Đang chờ trên máy. Kết nối Drive để sao lưu.")
         }
+    }
 
-        let targetAlbum = album ?? config.album
-        let targetDrive = config.target
-
-        Task {
-            var count = 0
-            var skipped = preFailedCount
-            let total = files.count
-
+    private func drainPickedQueueIfNeeded() {
+        guard !isDrainingPickedQueue else { return }
+        isDrainingPickedQueue = true
+        Task { [weak self] in
+            guard let self else { return }
             defer {
-                importingStatus = ""
-                pump()
+                self.isDrainingPickedQueue = false
+                self.importingStatus = ""
+                self.pump()
             }
 
-            for picked in files {
-                count += 1
-                if count == 1 || count % 3 == 0 || count == total {
-                    importingStatus = "Đang nhận \(count) / \(total)"
+            while !self.pickedItemQueue.isEmpty {
+                let (item, targetAlbum) = self.pickedItemQueue.removeFirst()
+                guard case .pickedFile(let picked, let assetId, let preThumb, let preDuration) = item else {
+                    continue
                 }
-
+                let targetDrive = self.config.target
+                let lightMode = self.config.lightStorageMode
                 let sanitizedName = MediaService.sanitizeFilename(
                     picked.suggestedName,
                     fallbackExt: MediaService.preferredExtension(for: picked.mimeType)
                 )
                 guard let mimeType = MediaService.resolveMimeType(filename: sanitizedName, fallback: picked.mimeType) else {
                     try? FileManager.default.removeItem(at: picked.tempURL)
-                    skipped += 1
                     continue
                 }
-
                 let isVideo = MediaService.isVideoMime(mimeType)
-                let lightMode = config.lightStorageMode
                 do {
                     let result = try await Task.detached(priority: .userInitiated) { () throws -> (String, Int64, Data?, Data?, Double?) in
                         let (hash, size) = try MediaService.hashAndSize(of: picked.tempURL)
                         if isVideo {
+                            if let preThumb {
+                                return (hash, size, preThumb, nil, preDuration)
+                            }
                             let (thumb, dur) = MediaService.makeVideoThumbnailAndDuration(from: picked.tempURL)
-                            return (hash, size, thumb, nil, dur)
+                            return (hash, size, thumb, nil, dur ?? preDuration)
                         } else {
-                            let thumb = MediaService.makeThumbnailData(from: picked.tempURL)
+                            let thumb = preThumb ?? MediaService.makeThumbnailData(from: picked.tempURL)
                             let disp = lightMode ? nil : MediaService.makeDisplayData(from: picked.tempURL)
                             return (hash, size, thumb, disp, nil)
                         }
@@ -754,43 +837,36 @@ final class MayStore: ObservableObject {
 
                     let hash = result.0
                     let size = result.1
-                    let thumbData = result.2
-                    let displayData = result.3
-                    let duration = result.4
-
                     guard size > 0 else {
                         try? FileManager.default.removeItem(at: picked.tempURL)
-                        skipped += 1
                         continue
                     }
 
                     let jobId = "\(hash)@\(targetAlbum)@\(targetDrive)"
-                    let isDuplicate = jobs.contains { existing in
+                    let isDuplicate = self.jobs.contains { existing in
                         existing.id == jobId ||
                         (existing.isUploaded &&
                          existing.hash.lowercased() == hash.lowercased() &&
                          existing.album == targetAlbum &&
                          (targetDrive == "auto" || existing.route == targetDrive))
                     }
-
                     if isDuplicate {
                         try? FileManager.default.removeItem(at: picked.tempURL)
-                        skipped += 1
                         continue
                     }
 
-                    _ = try store.storePendingFile(from: picked.tempURL, for: jobId)
-                    if let thumbData {
-                        store.saveThumbnailData(thumbData, for: jobId)
+                    _ = try self.store.storePendingFile(from: picked.tempURL, for: jobId)
+                    if let thumbData = result.2 {
+                        self.store.saveThumbnailData(thumbData, for: jobId)
                         let decodedThumb = await Task.detached(priority: .utility) {
-                            MediaService.decodeForDisplay(data: thumbData)
+                            MediaService.decodeForDisplay(data: thumbData, maxPixelSize: 380)
                         }.value
                         if let img = decodedThumb {
-                            thumbCache.setObject(img, forKey: jobId as NSString, cost: MediaService.imageByteCost(img))
+                            self.thumbCache.setObject(img, forKey: jobId as NSString, cost: MediaService.imageByteCost(img))
                         }
                     }
-                    if let displayData {
-                        store.saveDisplayData(displayData, for: jobId)
+                    if let displayData = result.3 {
+                        self.store.saveDisplayData(displayData, for: jobId)
                     }
 
                     let newJob = PhotoJob(
@@ -803,33 +879,24 @@ final class MayStore: ObservableObject {
                         route: nil,
                         created: Date().timeIntervalSince1970 * 1000,
                         size: size,
-                        duration: duration,
+                        duration: result.4,
                         file: nil,
                         folder: nil,
                         label: nil,
                         remoteId: nil,
                         remoteFolder: nil,
+                        assetId: assetId,
+                        uploadURL: nil,
                         error: "",
                         issue: ""
                     )
 
-                    jobs.insert(newJob, at: 0)
-                    if count == 1 || count % 5 == 0 || count == total {
-                        persistJobs()
-                    }
-                    pump()
+                    self.jobs.insert(newJob, at: 0)
+                    self.persistJobs()
+                    self.pump()
                 } catch {
                     try? FileManager.default.removeItem(at: picked.tempURL)
-                    skipped += 1
                 }
-            }
-
-            if skipped > 0 {
-                notify("Đã bỏ qua \(skipped) mục trùng, rỗng hoặc sai định dạng.")
-            } else if !hasAnySignedInDrive {
-                notify("Đang chờ trên máy. Kết nối Drive để sao lưu.")
-            } else {
-                notify("Đã thêm \(total) mục vào hàng đợi.")
             }
         }
     }
@@ -858,7 +925,7 @@ final class MayStore: ObservableObject {
     }
 
     func removePendingJob(_ job: PhotoJob) {
-        guard activeUploadJobId != job.id, !job.isUploaded else { return }
+        guard !isUploading(job.id), !job.isUploaded else { return }
         store.deletePendingFile(for: job.id)
         store.deleteThumbnail(for: job.id)
         store.deleteDisplayImage(for: job.id)
@@ -875,7 +942,7 @@ final class MayStore: ObservableObject {
         let clientID = effectiveClientID
 
         for job in targets {
-            if activeUploadJobId == job.id {
+            if isUploading(job.id) {
                 failedCount += 1
                 continue
             }
@@ -1049,38 +1116,117 @@ final class MayStore: ObservableObject {
     }
 
     func pump() {
-        guard !isPumping, !paused, isOnline, hasAnySignedInDrive else { return }
+        guard !paused, isOnline, hasAnySignedInDrive else { return }
         let clientID = effectiveClientID
         guard !clientID.isEmpty else { return }
 
-        isPumping = true
-        beginUploadBackgroundTask()
-        Task {
+        // Lane 1 (Video): max 1 large video uploading at once so it gets full upload pipe without saturating TCP.
+        if activeVideoJobId == nil,
+           let nextVideo = jobs.reversed().first(where: {
+               !$0.isUploaded && $0.error.isEmpty && $0.isVideo && !activeUploadJobIds.contains($0.id)
+           }) {
+            launchUploadLane(job: nextVideo, isVideoLane: true, clientID: clientID)
+        }
+
+        // Lane 2 (Photos): up to 2 concurrent photo uploads — photos NEVER wait behind a big video!
+        while activePhotoJobIds.count < 2 {
+            guard let nextPhoto = jobs.reversed().first(where: {
+                !$0.isUploaded && $0.error.isEmpty && !$0.isVideo && !activeUploadJobIds.contains($0.id)
+            }) else {
+                break
+            }
+            launchUploadLane(job: nextPhoto, isVideoLane: false, clientID: clientID)
+        }
+    }
+
+    private func launchUploadLane(job: PhotoJob, isVideoLane: Bool, clientID: String) {
+        let jobId = job.id
+        if isVideoLane {
+            activeVideoJobId = jobId
+        } else {
+            activePhotoJobIds.insert(jobId)
+        }
+        activeUploadJobIds.insert(jobId)
+        uploadProgressById[jobId] = UploadProgressInfo(bytesSent: 0, totalBytes: job.size, bytesPerSecond: 0, stage: "")
+        uploadSpeedTrackers.removeValue(forKey: jobId)
+        if uploadBgTask == .invalid {
+            beginUploadBackgroundTask()
+        }
+
+        Task { [weak self] in
+            guard let self else { return }
             defer {
-                self.isPumping = false
-                self.activeUploadJobId = nil
-                self.endUploadBackgroundTask()
+                if isVideoLane && self.activeVideoJobId == jobId {
+                    self.activeVideoJobId = nil
+                } else {
+                    self.activePhotoJobIds.remove(jobId)
+                }
+                self.activeUploadJobIds.remove(jobId)
+                self.uploadProgressById.removeValue(forKey: jobId)
+                self.uploadSpeedTrackers.removeValue(forKey: jobId)
+                self.retainedUploadAssets.removeValue(forKey: jobId)
+                if self.activeUploadJobIds.isEmpty {
+                    self.endUploadBackgroundTask()
+                }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    await self.refreshSignedInCache()
+                    self.pump()
+                }
             }
 
-            while !self.paused && self.isOnline && self.hasAnySignedInDrive {
-                // Upload oldest pending job without error first (same FIFO order as web Mây).
-                guard let nextJob = self.jobs.reversed().first(where: { !$0.isUploaded && $0.error.isEmpty }) else {
-                    break
-                }
-                self.activeUploadJobId = nextJob.id
-                self.activeUploadProgress = 0
-                do {
-                    try await self.uploadJob(nextJob, clientID: clientID, fullAccounts: [])
-                } catch let err as MayError {
-                    self.markJobError(jobId: nextJob.id, code: err.code.rawValue, message: err.message)
-                } catch {
-                    self.markJobError(jobId: nextJob.id, code: "drive", message: MayError.defaultMessage(for: .drive))
-                }
-                self.activeUploadJobId = nil
-                self.activeUploadProgress = 0
-                await self.refreshSignedInCache()
+            do {
+                try await self.uploadJob(job, clientID: clientID, fullAccounts: [])
+            } catch let err as MayError {
+                self.markJobError(jobId: jobId, code: err.code.rawValue, message: err.message)
+            } catch {
+                self.markJobError(jobId: jobId, code: "drive", message: MayError.defaultMessage(for: .drive))
             }
         }
+    }
+
+    private func updateUploadProgress(jobId: String, sent: Int64, expected: Int64) {
+        guard activeUploadJobIds.contains(jobId) else { return }
+        let now = Date().timeIntervalSinceReferenceDate
+        let total = max(expected, sent)
+        var speedBps = uploadProgressById[jobId]?.bytesPerSecond ?? 0
+
+        if let prev = uploadSpeedTrackers[jobId] {
+            let dt = now - prev.lastTime
+            if dt >= 0.35 {
+                let dBytes = max(0, sent - prev.lastBytes)
+                let inst = Double(dBytes) / dt
+                speedBps = prev.emaBps > 0 ? (prev.emaBps * 0.65 + inst * 0.35) : inst
+                uploadSpeedTrackers[jobId] = (now, sent, speedBps)
+            } else if sent < total {
+                // Throttle SwiftUI updates to ~3 Hz unless completed.
+                let cur = uploadProgressById[jobId]
+                let oldFrac = cur?.fraction ?? 0
+                let newFrac = total > 0 ? Double(sent) / Double(total) : 0
+                if abs(newFrac - oldFrac) < 0.015 {
+                    return
+                }
+            }
+        } else {
+            uploadSpeedTrackers[jobId] = (now, sent, 0)
+        }
+
+        uploadProgressById[jobId] = UploadProgressInfo(
+            bytesSent: sent,
+            totalBytes: total,
+            bytesPerSecond: speedBps,
+            stage: ""
+        )
+    }
+
+    private func setUploadStage(jobId: String, stage: String, totalBytes: Int64? = nil) {
+        guard activeUploadJobIds.contains(jobId) else { return }
+        var current = uploadProgressById[jobId] ?? UploadProgressInfo(bytesSent: 0, totalBytes: totalBytes ?? 0, bytesPerSecond: 0, stage: stage)
+        current.stage = stage
+        if let totalBytes, totalBytes > 0 {
+            current.totalBytes = totalBytes
+        }
+        uploadProgressById[jobId] = current
     }
 
     private func markJobError(jobId: String, code: String, message: String) {
@@ -1095,19 +1241,71 @@ final class MayStore: ObservableObject {
         guard let jobIndex = jobs.firstIndex(where: { $0.id == initialJob.id }) else { return }
         var job = jobs[jobIndex]
 
-        let fileURL = store.pendingFileURL(for: job.id)
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+        // 1. Resolve upload file URL: local pending file OR zero-copy direct PHAsset video URL!
+        let pendingURL = store.pendingFileURL(for: job.id)
+        let uploadFileURL: URL
+        if FileManager.default.fileExists(atPath: pendingURL.path) {
+            uploadFileURL = pendingURL
+        } else if let assetId = job.assetId, !assetId.isEmpty {
+            let currentJobId = job.id
+            setUploadStage(jobId: currentJobId, stage: "Đang mở video…", totalBytes: job.size)
+            let resolved = try await PhotoAssetResolver.resolveVideo(
+                assetId: assetId,
+                fallbackDestURL: pendingURL,
+                onProgress: { [weak self] pct, isCloud in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        if isCloud && pct > 0 && pct < 100 {
+                            self.setUploadStage(jobId: currentJobId, stage: "Đang tải từ iCloud · \(pct)%")
+                        }
+                    }
+                }
+            )
+            switch resolved {
+            case .directURL(let url, let retained):
+                retainedUploadAssets[job.id] = retained
+                uploadFileURL = url
+            case .extractedFile(let url):
+                uploadFileURL = url
+            }
+        } else {
             throw MayError(.file, "Thiếu bản trên máy. Chọn lại ảnh gốc.")
         }
 
+        // 2. Compute hardware-accelerated SHA-256 once if deferred (zero-copy direct videos).
         if job.hash.count != 64 {
-            let (hash, size) = try await Task.detached(priority: .utility) {
-                try MediaService.hashAndSize(of: fileURL)
+            setUploadStage(jobId: job.id, stage: "Đang kiểm tra…", totalBytes: job.size)
+            let (hash, size) = try await Task.detached(priority: .userInitiated) {
+                try MediaService.hashAndSize(of: uploadFileURL)
             }.value
+            guard size > 0 else {
+                throw MayError(.file, "Video rỗng hoặc không đọc được.")
+            }
             job.hash = hash
             job.size = size
             updateJob(job)
+
+            // If an identical uploaded copy already exists in the same album, remove this pending duplicate cleanly.
+            let alreadyUploaded = jobs.contains { existing in
+                existing.id != job.id &&
+                existing.isUploaded &&
+                existing.album == job.album &&
+                existing.hash.lowercased() == hash.lowercased() &&
+                (job.target == "auto" || existing.route == job.target)
+            }
+            if alreadyUploaded {
+                store.deletePendingFile(for: job.id)
+                store.deleteThumbnail(for: job.id)
+                store.deleteDisplayImage(for: job.id)
+                forgetCachedMedia(jobId: job.id)
+                jobs.removeAll { $0.id == job.id }
+                persistJobs()
+                notify("Video đã tồn tại trong album \(job.album).")
+                return
+            }
         }
+
+        setUploadStage(jobId: job.id, stage: "", totalBytes: job.size)
 
         let fixedId: String? = job.route ?? (job.target != "auto" ? job.target : nil)
         let candidates: [DriveAccount]
@@ -1144,7 +1342,7 @@ final class MayStore: ObservableObject {
                     account: acc,
                     clientID: clientID,
                     job: jobSnapshot,
-                    fileURL: fileURL,
+                    fileURL: uploadFileURL,
                     onRemoteAllocated: { [weak self] remoteId, remoteFolder in
                         await MainActor.run {
                             guard let self, let idx = self.jobs.firstIndex(where: { $0.id == currentJobId }) else { return }
@@ -1153,15 +1351,18 @@ final class MayStore: ObservableObject {
                             self.persistJobs()
                         }
                     },
+                    onUploadSessionChanged: { [weak self] sessionURL in
+                        await MainActor.run {
+                            guard let self, let idx = self.jobs.firstIndex(where: { $0.id == currentJobId }) else { return }
+                            self.jobs[idx].uploadURL = sessionURL
+                            self.persistJobs()
+                        }
+                    },
                     onProgress: { [weak self] sent, expected in
                         let denom = expected > 0 ? expected : jobSnapshot.size
                         guard denom > 0 else { return }
-                        let fraction = min(1.0, max(0.0, Double(sent) / Double(denom)))
                         Task { @MainActor [weak self] in
-                            guard let self, self.activeUploadJobId == currentJobId else { return }
-                            if abs(fraction - self.activeUploadProgress) >= 0.02 || fraction >= 0.99 {
-                                self.activeUploadProgress = fraction
-                            }
+                            self?.updateUploadProgress(jobId: currentJobId, sent: sent, expected: denom)
                         }
                     }
                 )
@@ -1179,6 +1380,7 @@ final class MayStore: ObservableObject {
                 job.route = nil
                 job.remoteId = nil
                 job.remoteFolder = nil
+                job.uploadURL = nil
                 updateJob(job)
                 full.insert(acc.id)
 
@@ -1189,7 +1391,7 @@ final class MayStore: ObservableObject {
                 throw err
             }
 
-            // Upload verified! Update account usage, finalize job, and remove queued full-size file.
+            // Upload verified! Update account usage, finalize job, and clean any local pending copy.
             if let accIdx = config.drives.firstIndex(where: { $0.id == acc.id }) {
                 config.drives[accIdx].used += job.size
                 persistConfig()
@@ -1199,6 +1401,7 @@ final class MayStore: ObservableObject {
             job.folder = receipt.folderId
             job.remoteId = receipt.fileId
             job.remoteFolder = receipt.folderId
+            job.uploadURL = nil
             job.label = acc.label
             job.error = ""
             job.issue = ""
@@ -1452,10 +1655,13 @@ final class MayStore: ObservableObject {
         return try await task.value
     }
 
-    /// Creates a realtime streaming AVPlayerItem directly from Google Drive (HTTP 206 Byte-Range, ~1s startup, 0 disk bloat)
-    /// or a 0ms hard-linked local AVPlayerItem if the video is still queued on device.
-    func makeRealtimeVideoPlayerItem(for job: PhotoJob) throws -> (item: AVPlayerItem, loader: DriveVideoResourceLoader?, tempURL: URL?) {
+    /// Creates a realtime streaming AVPlayerItem directly from Google Drive (HTTP 206 Byte-Range, 0 disk bloat)
+    /// or a 0ms direct local AVPlayerItem if the video is still queued on device (supports zero-copy PHAsset!).
+    func makeRealtimeVideoPlayerItem(for job: PhotoJob) async throws -> (item: AVPlayerItem, loader: DriveVideoResourceLoader?, tempURL: URL?) {
         if !job.isUploaded {
+            if let retained = retainedUploadAssets[job.id] {
+                return (AVPlayerItem(asset: retained), nil, nil)
+            }
             let localURL = store.pendingFileURL(for: job.id)
             if FileManager.default.fileExists(atPath: localURL.path) {
                 let ext = MediaService.preferredExtension(for: job.type)
@@ -1469,6 +1675,10 @@ final class MayStore: ObservableObject {
                     try FileManager.default.copyItem(at: localURL, to: tempURL)
                 }
                 return (AVPlayerItem(url: tempURL), nil, tempURL)
+            }
+            if let assetId = job.assetId, !assetId.isEmpty,
+               let avAsset = await PhotoAssetResolver.resolveAVAssetForPlayback(assetId: assetId) {
+                return (AVPlayerItem(asset: avAsset), nil, nil)
             }
         }
 
@@ -1509,6 +1719,21 @@ final class MayStore: ObservableObject {
                 }
                 return (tempURL, true)
             }
+            if let assetId = job.assetId, !assetId.isEmpty {
+                let ext = MediaService.preferredExtension(for: job.type)
+                let tempURL = store.makeTemporaryPlaybackURL(extension: ext)
+                let resolved = try await PhotoAssetResolver.resolveVideo(
+                    assetId: assetId,
+                    fallbackDestURL: tempURL,
+                    onProgress: { _, _ in }
+                )
+                switch resolved {
+                case .directURL(let url, _):
+                    return (url, false)
+                case .extractedFile(let url):
+                    return (url, true)
+                }
+            }
         }
 
         guard let fileId = job.file,
@@ -1527,11 +1752,25 @@ final class MayStore: ObservableObject {
 
     func prepareShareURL(for job: PhotoJob) async -> URL? {
         if !job.isUploaded {
-            return store.makeTemporaryCopyForSharing(job: job)
+            if let localCopy = store.makeTemporaryCopyForSharing(job: job) {
+                return localCopy
+            }
+            if job.isVideo, let prepared = try? await prepareVideoPlaybackURL(for: job) {
+                let wrapped = store.makeTemporaryCopyForSharing(from: prepared.url, name: job.name)
+                if prepared.isTemporary {
+                    try? FileManager.default.removeItem(at: prepared.url)
+                }
+                return wrapped
+            }
+            return nil
         }
         if job.isVideo {
             if let prepared = try? await prepareVideoPlaybackURL(for: job) {
-                return prepared.url
+                let wrapped = store.makeTemporaryCopyForSharing(from: prepared.url, name: job.name)
+                if prepared.isTemporary {
+                    try? FileManager.default.removeItem(at: prepared.url)
+                }
+                return wrapped
             }
             return nil
         }

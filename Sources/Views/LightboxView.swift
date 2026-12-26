@@ -256,7 +256,7 @@ struct LightboxView: View {
                         .font(.system(size: 16))
                         .foregroundColor(MayTheme.danger)
                 }
-            } else if store.activeUploadJobId == job.id {
+            } else if store.isUploading(job.id) {
                 ProgressView()
                     .controlSize(.small)
             } else {
@@ -758,6 +758,7 @@ private final class VideoPageViewController: UIViewController, LightboxItemPage 
     private var tempURL: URL?
     private var statusObserver: NSKeyValueObservation?
     private var timeControlObserver: NSKeyValueObservation?
+    private var prepareTask: Task<Void, Never>?
     private var hasPreparedStream = false
 
     init(job: PhotoJob, store: MayStore, onRequestReauth: @escaping (PhotoJob) -> Void) {
@@ -832,6 +833,7 @@ private final class VideoPageViewController: UIViewController, LightboxItemPage 
     }
 
     deinit {
+        prepareTask?.cancel()
         statusObserver?.invalidate()
         timeControlObserver?.invalidate()
         streamLoader?.invalidate()
@@ -849,52 +851,65 @@ private final class VideoPageViewController: UIViewController, LightboxItemPage 
         hasPreparedStream = true
         spinner.startAnimating()
 
-        do {
-            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-            try? AVAudioSession.sharedInstance().setActive(true)
+        let currentJob = self.job
+        prepareTask?.cancel()
+        prepareTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+                try? AVAudioSession.sharedInstance().setActive(true)
 
-            let prepared = try store.makeRealtimeVideoPlayerItem(for: job)
-            streamLoader = prepared.loader
-            tempURL = prepared.tempURL
+                let prepared = try await self.store.makeRealtimeVideoPlayerItem(for: currentJob)
+                guard !Task.isCancelled else {
+                    prepared.loader?.invalidate()
+                    if let url = prepared.tempURL {
+                        try? FileManager.default.removeItem(at: url)
+                    }
+                    return
+                }
 
-            let avPlayer = AVPlayer(playerItem: prepared.item)
-            avPlayer.automaticallyWaitsToMinimizeStalling = true
-            player = avPlayer
-            playerVC.player = avPlayer
+                self.streamLoader = prepared.loader
+                self.tempURL = prepared.tempURL
 
-            statusObserver = prepared.item.observe(\.status, options: [.new]) { [weak self] item, _ in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if item.status == .failed {
-                        self.spinner.stopAnimating()
-                        self.hasPreparedStream = false
+                let avPlayer = AVPlayer(playerItem: prepared.item)
+                avPlayer.automaticallyWaitsToMinimizeStalling = true
+                self.player = avPlayer
+                self.playerVC.player = avPlayer
+
+                self.statusObserver = prepared.item.observe(\.status, options: [.new]) { [weak self] item, _ in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        if item.status == .failed {
+                            self.spinner.stopAnimating()
+                            self.hasPreparedStream = false
+                        }
                     }
                 }
-            }
 
-            timeControlObserver = avPlayer.observe(\.timeControlStatus, options: [.new]) { [weak self] p, _ in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if p.timeControlStatus == .playing {
-                        self.spinner.stopAnimating()
-                        self.thumbView.isHidden = true
-                    } else if p.timeControlStatus == .waitingToPlayAtSpecifiedRate {
-                        self.spinner.startAnimating()
-                    } else {
-                        self.spinner.stopAnimating()
+                self.timeControlObserver = avPlayer.observe(\.timeControlStatus, options: [.new]) { [weak self] p, _ in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        if p.timeControlStatus == .playing {
+                            self.spinner.stopAnimating()
+                            self.thumbView.isHidden = true
+                        } else if p.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+                            self.spinner.startAnimating()
+                        } else {
+                            self.spinner.stopAnimating()
+                        }
                     }
                 }
-            }
 
-            // Let AVPlayer's stall-minimizer build a smooth buffer before starting (eliminates black flashes!).
-            avPlayer.play()
-        } catch let err as MayError where err.code == .auth {
-            spinner.stopAnimating()
-            reauthButton.isHidden = false
-            hasPreparedStream = false
-        } catch {
-            spinner.stopAnimating()
-            hasPreparedStream = false
+                // Let AVPlayer's stall-minimizer build a smooth buffer before starting (eliminates black flashes!).
+                avPlayer.play()
+            } catch let err as MayError where err.code == .auth {
+                self.spinner.stopAnimating()
+                self.reauthButton.isHidden = false
+                self.hasPreparedStream = false
+            } catch {
+                self.spinner.stopAnimating()
+                self.hasPreparedStream = false
+            }
         }
     }
 

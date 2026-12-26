@@ -68,7 +68,7 @@ struct QueueView: View {
                                     }
                                     .buttonStyle(.plain)
                                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                        if store.activeUploadJobId != job.id {
+                                        if !store.isUploading(job.id) {
                                             Button("Xóa", role: .destructive) {
                                                 store.removePendingJob(job)
                                             }
@@ -139,11 +139,13 @@ struct QueueView: View {
                         }
                     }
                     Button("Chia sẻ") {
-                        if let url = LocalStore.shared.makeTemporaryCopyForSharing(job: job) {
-                            sharePayload = SharePayload(urls: [url])
+                        Task {
+                            if let url = await store.prepareShareURL(for: job) {
+                                sharePayload = SharePayload(urls: [url])
+                            }
                         }
                     }
-                    if store.activeUploadJobId != job.id {
+                    if !store.isUploading(job.id) {
                         Button("Bỏ khỏi hàng đợi", role: .destructive) {
                             store.removePendingJob(job)
                         }
@@ -182,14 +184,14 @@ struct QueueView: View {
                         .font(.caption)
                         .foregroundColor(MayTheme.danger)
                         .lineLimit(1)
-                } else if store.activeUploadJobId == job.id {
-                    let pct = Int(round(store.activeUploadProgress * 100))
+                } else if store.isUploading(job.id) {
+                    let info = store.uploadInfo(for: job.id)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(pct > 0 ? "Đang tải lên · \(pct)% (\(MayConstants.formatBytes(job.size)))" : "Đang tải lên · \(MayConstants.formatBytes(job.size))")
+                        Text(uploadSubtitle(for: job, info: info))
                             .font(.caption.monospacedDigit())
                             .foregroundColor(MayTheme.accent)
                             .lineLimit(1)
-                        ProgressView(value: max(0.02, store.activeUploadProgress))
+                        ProgressView(value: max(0.02, info?.fraction ?? 0.02))
                             .tint(MayTheme.accent)
                     }
                 } else {
@@ -205,7 +207,7 @@ struct QueueView: View {
             if job.isUploaded {
                 Image(systemName: "checkmark.circle.fill")
                     .foregroundColor(MayTheme.success)
-            } else if store.activeUploadJobId == job.id {
+            } else if store.isUploading(job.id) {
                 ProgressView()
                     .controlSize(.small)
             } else if !job.error.isEmpty {
@@ -217,5 +219,24 @@ struct QueueView: View {
             }
         }
         .padding(.vertical, 2)
+    }
+
+    private func uploadSubtitle(for job: PhotoJob, info: UploadProgressInfo?) -> String {
+        guard let info else {
+            return job.size > 0 ? "Đang tải lên · \(MayConstants.formatBytes(job.size))" : "Đang tải lên…"
+        }
+        if !info.stage.isEmpty {
+            return info.stage
+        }
+        let total = info.totalBytes > 0 ? info.totalBytes : job.size
+        let speed = MayConstants.formatSpeed(info.bytesPerSecond)
+        if info.percent > 0 && total > 0 {
+            let progressBytes = "\(MayConstants.formatBytes(info.bytesSent)) / \(MayConstants.formatBytes(total))"
+            if !speed.isEmpty {
+                return "\(info.percent)% · \(progressBytes) · \(speed)"
+            }
+            return "\(info.percent)% · \(progressBytes)"
+        }
+        return total > 0 ? "Đang kết nối Drive · \(MayConstants.formatBytes(total))" : "Đang kết nối Drive…"
     }
 }

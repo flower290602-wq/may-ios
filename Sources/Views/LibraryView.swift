@@ -143,8 +143,11 @@ struct LibraryView: View {
                     onProgress: { status in
                         store.setPickingStatus(status)
                     },
-                    onPicked: { files, failed in
-                        store.handlePickedResult(files, failedCount: failed, album: store.config.album)
+                    onItemReady: { item in
+                        store.enqueuePickedLibraryItem(item, album: store.config.album)
+                    },
+                    onBatchDone: { ready, failed in
+                        store.handlePickBatchCompleted(readyCount: ready, failedCount: failed)
                     }
                 )
             }
@@ -260,7 +263,10 @@ struct LibraryView: View {
     private var addMenu: some View {
         Menu {
             Button {
-                showPhotoPicker = true
+                Task {
+                    await PhotoLibraryPicker.ensurePhotoAccessIfNeeded()
+                    showPhotoPicker = true
+                }
             } label: {
                 Label("Chọn ảnh & video", systemImage: "photo.on.rectangle")
             }
@@ -339,7 +345,10 @@ struct LibraryView: View {
             Text("Chưa có ảnh")
                 .font(.headline)
             Button("Thêm ảnh") {
-                showPhotoPicker = true
+                Task {
+                    await PhotoLibraryPicker.ensurePhotoAccessIfNeeded()
+                    showPhotoPicker = true
+                }
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.regular)
