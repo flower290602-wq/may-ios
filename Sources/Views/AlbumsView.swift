@@ -88,11 +88,21 @@ struct AlbumDetailView: View {
 
     @State private var showPhotoPicker = false
     @State private var lightbox: LightboxSelection?
+    @State private var isSelecting = false
+    @State private var selectedIds: Set<String> = []
+    @State private var showBulkDeleteConfirm = false
+    @State private var isDeleting = false
+    @State private var editingJob: PhotoJob? = nil
+    @State private var singleDeleteJob: PhotoJob? = nil
 
     private let gridColumns = Array(repeating: GridItem(.flexible(), spacing: 1.5), count: 3)
 
     private var items: [PhotoJob] {
         store.jobs(in: albumName)
+    }
+
+    private var selectedJobs: [PhotoJob] {
+        items.filter { selectedIds.contains($0.id) }
     }
 
     private var driveFolderLinks: [DriveFolderLink] {
@@ -108,77 +118,150 @@ struct AlbumDetailView: View {
     }
 
     var body: some View {
-        Group {
-            if items.isEmpty {
-                VStack(spacing: 12) {
-                    Image(systemName: "photo")
-                        .font(.system(size: 40, weight: .light))
-                        .foregroundColor(.secondary)
-                    Text("Album trống")
-                        .font(.headline)
-                    Button("Thêm ảnh") {
-                        showPhotoPicker = true
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    LazyVGrid(columns: gridColumns, spacing: 1.5) {
-                        ForEach(items) { job in
-                            Button {
-                                lightbox = LightboxSelection(items: items, initialJobId: job.id)
-                            } label: {
-                                PhotoThumbnailView(job: job)
-                            }
-                            .buttonStyle(.plain)
+        ZStack(alignment: .bottom) {
+            Group {
+                if items.isEmpty {
+                    VStack(spacing: 12) {
+                        Image(systemName: "photo")
+                            .font(.system(size: 40, weight: .light))
+                            .foregroundColor(.secondary)
+                        Text("Album trống")
+                            .font(.headline)
+                        Button("Thêm ảnh") {
+                            showPhotoPicker = true
                         }
+                        .buttonStyle(.borderedProminent)
                     }
-                    .padding(.bottom, 24)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVGrid(columns: gridColumns, spacing: 1.5) {
+                            ForEach(items) { job in
+                                Button {
+                                    if isSelecting {
+                                        toggleSelection(job.id)
+                                    } else {
+                                        lightbox = LightboxSelection(items: items, initialJobId: job.id)
+                                    }
+                                } label: {
+                                    PhotoThumbnailView(job: job, showStatusMark: !isSelecting)
+                                        .overlay {
+                                            if isSelecting {
+                                                SelectionCheckOverlay(isSelected: selectedIds.contains(job.id))
+                                            }
+                                        }
+                                }
+                                .buttonStyle(.plain)
+                                .contextMenu {
+                                    if !isSelecting {
+                                        Button {
+                                            editingJob = job
+                                        } label: {
+                                            Label("Chỉnh sửa & ghi chú", systemImage: "pencil.tip.crop.circle")
+                                        }
+                                        Button {
+                                            isSelecting = true
+                                            selectedIds = [job.id]
+                                        } label: {
+                                            Label("Chọn nhiều ảnh", systemImage: "checkmark.circle")
+                                        }
+                                        Divider()
+                                        Button(role: .destructive) {
+                                            singleDeleteJob = job
+                                        } label: {
+                                            Label("Xóa ảnh", systemImage: "trash")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.bottom, isSelecting ? 84 : 24)
+                    }
                 }
+            }
+            .background(Color(.systemBackground))
+
+            if isSelecting {
+                MultiSelectActionBar(
+                    selectedCount: selectedJobs.count,
+                    isDeleting: isDeleting,
+                    onDelete: { showBulkDeleteConfirm = true }
+                )
+                .padding(.bottom, 16)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .background(Color(.systemBackground))
         .navigationTitle(albumName)
         .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(isSelecting)
         .toolbar {
-            if !driveFolderLinks.isEmpty {
+            if isSelecting {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button(selectedJobs.count == items.count && !items.isEmpty ? "Bỏ chọn" : "Chọn hết") {
+                        if selectedJobs.count == items.count {
+                            selectedIds.removeAll()
+                        } else {
+                            selectedIds = Set(items.map(\.id))
+                        }
+                    }
+                    .font(.subheadline)
+                }
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Menu {
-                        ForEach(driveFolderLinks) { link in
-                            if let url = MayConstants.driveFolderURL(id: link.id) {
-                                Link(link.label, destination: url)
+                    Button("Xong") {
+                        exitSelectMode()
+                    }
+                    .fontWeight(.semibold)
+                }
+            } else {
+                if !items.isEmpty {
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button("Chọn") {
+                            withAnimation(.easeOut(duration: 0.18)) {
+                                isSelecting = true
+                                selectedIds.removeAll()
                             }
                         }
-                    } label: {
-                        Image(systemName: "arrow.up.right.square")
+                        .font(.subheadline.weight(.medium))
                     }
                 }
-            }
-            ToolbarItem(placement: .navigationBarTrailing) {
-                Menu {
-                    Button {
-                        showPhotoPicker = true
-                    } label: {
-                        Label("Chọn từ thư viện", systemImage: "photo.on.rectangle")
+                if !driveFolderLinks.isEmpty {
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Menu {
+                            ForEach(driveFolderLinks) { link in
+                                if let url = MayConstants.driveFolderURL(id: link.id) {
+                                    Link(link.label, destination: url)
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "arrow.up.right.square")
+                        }
                     }
-                    Button {
-                        store.openCamera(forAlbum: albumName)
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Menu {
+                        Button {
+                            showPhotoPicker = true
+                        } label: {
+                            Label("Chọn từ thư viện", systemImage: "photo.on.rectangle")
+                        }
+                        Button {
+                            store.openCamera(forAlbum: albumName)
+                        } label: {
+                            Label("Chụp ảnh", systemImage: "camera")
+                        }
+                        Divider()
+                        Button {
+                            store.setTimemarkEnabled(!store.config.timemarkEnabled)
+                        } label: {
+                            Label(
+                                "Dấu ngày giờ & vị trí",
+                                systemImage: store.config.timemarkEnabled ? "checkmark.circle.fill" : "circle"
+                            )
+                        }
                     } label: {
-                        Label("Chụp ảnh", systemImage: "camera")
+                        Image(systemName: "plus")
+                            .font(.system(size: 17, weight: .semibold))
                     }
-                    Divider()
-                    Button {
-                        store.setTimemarkEnabled(!store.config.timemarkEnabled)
-                    } label: {
-                        Label(
-                            "Dấu ngày giờ & vị trí",
-                            systemImage: store.config.timemarkEnabled ? "checkmark.circle.fill" : "circle"
-                        )
-                    }
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 17, weight: .semibold))
                 }
             }
         }
@@ -192,6 +275,66 @@ struct AlbumDetailView: View {
         }
         .fullScreenCover(item: $lightbox) { selection in
             LightboxView(selection: selection)
+        }
+        .fullScreenCover(item: $editingJob) { job in
+            PhotoEditorView(sourceJob: job)
+        }
+        .confirmationDialog(
+            "Xóa \(selectedJobs.count) ảnh đã chọn?",
+            isPresented: $showBulkDeleteConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Xóa \(selectedJobs.count) ảnh", role: .destructive) {
+                performBulkDelete()
+            }
+            Button("Hủy", role: .cancel) {}
+        } message: {
+            Text("Ảnh đã sao lưu sẽ được chuyển vào Thùng rác trên Google Drive.")
+        }
+        .confirmationDialog(
+            "Xóa ảnh này?",
+            isPresented: Binding(
+                get: { singleDeleteJob != nil },
+                set: { if !$0 { singleDeleteJob = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let job = singleDeleteJob {
+                Button("Xóa ảnh", role: .destructive) {
+                    singleDeleteJob = nil
+                    Task { _ = await store.deleteJobs([job]) }
+                }
+            }
+            Button("Hủy", role: .cancel) { singleDeleteJob = nil }
+        } message: {
+            Text("Ảnh đã sao lưu sẽ được chuyển vào Thùng rác trên Google Drive.")
+        }
+    }
+
+    private func toggleSelection(_ id: String) {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if selectedIds.contains(id) {
+            selectedIds.remove(id)
+        } else {
+            selectedIds.insert(id)
+        }
+    }
+
+    private func exitSelectMode() {
+        withAnimation(.easeOut(duration: 0.18)) {
+            isSelecting = false
+            selectedIds.removeAll()
+        }
+    }
+
+    private func performBulkDelete() {
+        let targets = selectedJobs
+        guard !targets.isEmpty, !isDeleting else { return }
+        isDeleting = true
+        Task {
+            _ = await store.deleteJobs(targets)
+            isDeleting = false
+            exitSelectMode()
         }
     }
 }

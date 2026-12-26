@@ -66,6 +66,71 @@ struct PhotoThumbnailView: View {
     }
 }
 
+struct SelectionCheckOverlay: View {
+    let isSelected: Bool
+
+    var body: some View {
+        ZStack(alignment: .bottomTrailing) {
+            if isSelected {
+                Color.black.opacity(0.22)
+            }
+            Group {
+                if isSelected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 22, weight: .semibold))
+                        .foregroundStyle(.white, MayTheme.accent)
+                } else {
+                    Circle()
+                        .fill(Color.black.opacity(0.22))
+                        .frame(width: 22, height: 22)
+                        .overlay(Circle().stroke(Color.white.opacity(0.9), lineWidth: 1.5))
+                }
+            }
+            .padding(6)
+        }
+    }
+}
+
+struct MultiSelectActionBar: View {
+    let selectedCount: Int
+    let isDeleting: Bool
+    let onDelete: () -> Void
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Text(selectedCount == 0 ? "Chọn ảnh để xóa" : "Đã chọn \(selectedCount) ảnh")
+                .font(.subheadline.weight(.medium))
+                .foregroundColor(.primary)
+
+            Spacer(minLength: 8)
+
+            Button(role: .destructive) {
+                onDelete()
+            } label: {
+                if isDeleting {
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(width: 56, height: 28)
+                } else {
+                    Label("Xóa", systemImage: "trash")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(selectedCount > 0 ? MayTheme.danger : Color(.tertiaryLabel), in: Capsule())
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(selectedCount == 0 || isDeleting)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.regularMaterial, in: Capsule())
+        .shadow(color: Color.black.opacity(0.14), radius: 10, y: 3)
+        .padding(.horizontal, 18)
+    }
+}
+
 struct CreateAlbumSheet: View {
     @EnvironmentObject private var store: MayStore
     @Environment(\.dismiss) private var dismiss

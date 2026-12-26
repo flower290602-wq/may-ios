@@ -542,6 +542,27 @@ actor GoogleDriveService {
         return data
     }
 
+    /// Moves a Drive file created by Mây to Google Drive Trash (recoverable for 30 days, removed from app sync).
+    func trashFile(account: DriveAccount, clientID: String, fileId: String) async throws {
+        guard let encoded = fileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let url = URL(string: "\(apiBase)/files/\(encoded)") else {
+            throw MayError(.drive)
+        }
+        let body = try JSONSerialization.data(withJSONObject: ["trashed": true])
+        do {
+            _ = try await callDrive(
+                account: account,
+                clientID: clientID,
+                url: url,
+                method: "PATCH",
+                headers: ["Content-Type": "application/json"],
+                body: body
+            )
+        } catch let err as MayError where err.status == 404 {
+            // Already deleted on Drive.
+        }
+    }
+
     func fetchGallerySnapshot(account: DriveAccount, clientID: String) async throws -> DriveGallerySnapshot {
         let folderMime = "application/vnd.google-apps.folder"
         let rootQuery = "'root' in parents and name = \(driveQuoted(MayConstants.rootDriveFolderName)) and mimeType = \(driveQuoted(folderMime))"

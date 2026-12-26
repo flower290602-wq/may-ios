@@ -780,6 +780,172 @@ final class MayStore: ObservableObject {
         persistJobs()
     }
 
+    /// Deletes one or multiple photos locally and moves uploaded copies to Google Drive Trash.
+    func deleteJobs(_ targets: [PhotoJob]) async -> (deleted: Int, failed: Int) {
+        guard !targets.isEmpty else { return (0, 0) }
+        var deletedIds: Set<String> = []
+        var failedCount = 0
+        let clientID = effectiveClientID
+
+        for job in targets {
+            if activeUploadJobId == job.id {
+                failedCount += 1
+                continue
+            }
+
+            if job.isUploaded {
+                if let fileId = job.file, !fileId.isEmpty, let acc = account(id: job.route) {
+                    guard isOnline, isSignedIn(acc), !clientID.isEmpty else {
+                        failedCount += 1
+                        continue
+                    }
+                    do {
+                        try await drive.trashFile(account: acc, clientID: clientID, fileId: fileId)
+                        if let accIdx = config.drives.firstIndex(where: { $0.id == acc.id }) {
+                            config.drives[accIdx].used = max(0, config.drives[accIdx].used - job.size)
+                        }
+                    } catch {
+                        failedCount += 1
+                        continue
+                    }
+                }
+                store.deleteThumbnail(for: job.id)
+                store.deleteDisplayImage(for: job.id)
+                forgetCachedMedia(jobId: job.id)
+                deletedIds.insert(job.id)
+            } else {
+                store.deletePendingFile(for: job.id)
+                store.deleteThumbnail(for: job.id)
+                store.deleteDisplayImage(for: job.id)
+                forgetCachedMedia(jobId: job.id)
+                deletedIds.insert(job.id)
+            }
+        }
+
+        if !deletedIds.isEmpty {
+            jobs.removeAll { deletedIds.contains($0.id) }
+            persistJobs()
+            persistConfig()
+        }
+
+        let deletedCount = deletedIds.count
+        if deletedCount > 0 && failedCount == 0 {
+            notify(deletedCount == 1 ? "Đã xóa ảnh." : "Đã xóa \(deletedCount) ảnh.")
+        } else if deletedCount > 0 && failedCount > 0 {
+            notify("Đã xóa \(deletedCount) ảnh · \(failedCount) ảnh chưa xóa được.")
+        } else if failedCount > 0 {
+            notify(isOnline ? "Không thể xóa ảnh trên Drive. Kiểm tra đăng nhập." : "Cần có mạng để xóa ảnh đã sao lưu trên Drive.")
+        }
+        return (deletedCount, failedCount)
+    }
+
+    /// Loads the best available image for full-resolution editing & annotation.
+    func loadEditableImage(for job: PhotoJob) async throws -> UIImage {
+        if !job.isUploaded {
+            let url = store.pendingFileURL(for: job.id)
+            if FileManager.default.fileExists(atPath: url.path) {
+                let loaded: UIImage? = await Task.detached(priority: .userInitiated) {
+                    guard let data = try? Data(contentsOf: url) else { return nil }
+                    return UIImage(data: data)
+                }.value
+                if let loaded { return loaded }
+            }
+        }
+
+        if let data = try? await fetchOriginalData(for: job, cacheForViewing: true) {
+            let loaded: UIImage? = await Task.detached(priority: .userInitiated) {
+                UIImage(data: data)
+            }.value
+            if let loaded { return loaded }
+        }
+
+        return try await loadDisplayImage(for: job)
+    }
+
+    /// Saves an edited/annotated image into the same album and optionally replaces the original photo.
+    func saveEditedImage(_ editedImage: UIImage, from sourceJob: PhotoJob, replaceOriginal: Bool) async throws -> PhotoJob {
+        let baseName = ((sourceJob.name.isEmpty ? "IMG" : sourceJob.name) as NSString).deletingPathExtension
+        let cleanBase = baseName.hasSuffix("_note") ? baseName : "\(baseName)_note"
+        let suggestedName = MediaService.sanitizeFilename("\(cleanBase).jpg", fallbackExt: "jpg")
+        let targetAlbum = sourceJob.album.isEmpty ? config.album : sourceJob.album
+        let targetDrive = config.target
+
+        let prepared: (URL, String, Int64, Data?, Data?, UIImage?, UIImage?) = try await Task.detached(priority: .userInitiated) {
+            let jpegData: Data? = autoreleasepool {
+                editedImage.jpegData(compressionQuality: 0.91)
+            }
+            guard let jpegData else {
+                throw MayError(.file, "Không thể xuất ảnh đã chỉnh sửa.")
+            }
+            let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("may_edit_\(UUID().uuidString).jpg")
+            try jpegData.write(to: tempURL, options: .atomic)
+            let (hash, size) = try MediaService.hashAndSize(of: tempURL)
+            let thumbData = MediaService.makeThumbnailData(from: tempURL)
+            let displayData = MediaService.makeDisplayData(from: tempURL)
+            let decodedThumb = thumbData.flatMap { MediaService.decodeForDisplay(data: $0) }
+            let decodedDisp = displayData.flatMap { MediaService.decodeForDisplay(data: $0) }
+            return (tempURL, hash, size, thumbData, displayData, decodedThumb, decodedDisp)
+        }.value
+
+        let tempURL = prepared.0
+        let hash = prepared.1
+        let size = prepared.2
+        let jobId = "\(hash)@\(targetAlbum)@\(targetDrive)"
+
+        if let existing = jobs.first(where: { $0.id == jobId }) {
+            try? FileManager.default.removeItem(at: tempURL)
+            return existing
+        }
+
+        _ = try store.storePendingFile(from: tempURL, for: jobId)
+        if let thumbData = prepared.3 {
+            store.saveThumbnailData(thumbData, for: jobId)
+        }
+        if let thumbImg = prepared.5 {
+            thumbCache.setObject(thumbImg, forKey: jobId as NSString, cost: MediaService.imageByteCost(thumbImg))
+        }
+        if let displayData = prepared.4 {
+            store.saveDisplayData(displayData, for: jobId)
+        }
+        if let dispImg = prepared.6 {
+            displayImageCache.setObject(dispImg, forKey: jobId as NSString, cost: MediaService.imageByteCost(dispImg))
+        }
+
+        let newJob = PhotoJob(
+            id: jobId,
+            name: suggestedName,
+            type: "image/jpeg",
+            hash: hash,
+            album: targetAlbum,
+            target: targetDrive,
+            route: nil,
+            created: Date().timeIntervalSince1970 * 1000,
+            size: size,
+            file: nil,
+            folder: nil,
+            label: nil,
+            remoteId: nil,
+            remoteFolder: nil,
+            error: "",
+            issue: ""
+        )
+
+        jobs.insert(newJob, at: 0)
+        persistJobs()
+        pump()
+
+        if replaceOriginal {
+            let res = await deleteJobs([sourceJob])
+            if res.failed == 0 {
+                notify("Đã lưu và thay ảnh gốc.")
+            }
+        } else {
+            notify("Đã lưu bản chỉnh sửa mới.")
+        }
+
+        return newJob
+    }
+
     private func beginUploadBackgroundTask() {
         endUploadBackgroundTask()
         uploadBgTask = UIApplication.shared.beginBackgroundTask(withName: "MayPhotoUpload") { [weak self] in

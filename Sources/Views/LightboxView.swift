@@ -10,15 +10,18 @@ struct LightboxView: View {
     @EnvironmentObject private var store: MayStore
     @Environment(\.dismiss) private var dismiss
 
-    let items: [PhotoJob]
+    @State private var items: [PhotoJob]
     @State private var currentId: String
     @State private var showChrome = true
     @State private var showInfo = false
     @State private var sharePayload: LightboxSharePayload?
     @State private var isPreparingShare = false
+    @State private var editingJob: PhotoJob? = nil
+    @State private var showDeleteConfirm = false
+    @State private var isDeleting = false
 
     init(selection: LightboxSelection) {
-        self.items = selection.items
+        self._items = State(initialValue: selection.items)
         self._currentId = State(initialValue: selection.initialJobId)
     }
 
@@ -78,6 +81,51 @@ struct LightboxView: View {
             ActivityShareSheet(items: [payload.url]) {
                 try? FileManager.default.removeItem(at: payload.url.deletingLastPathComponent())
                 sharePayload = nil
+            }
+        }
+        .fullScreenCover(item: $editingJob) { job in
+            PhotoEditorView(sourceJob: job) { newJob, replaced in
+                if replaced {
+                    if let idx = items.firstIndex(where: { $0.id == job.id }) {
+                        items[idx] = newJob
+                    } else {
+                        items.insert(newJob, at: 0)
+                    }
+                } else {
+                    let insertIdx = min(items.count, currentIndex)
+                    items.insert(newJob, at: insertIdx)
+                }
+                currentId = newJob.id
+            }
+        }
+        .confirmationDialog("Xóa ảnh này?", isPresented: $showDeleteConfirm, titleVisibility: .visible) {
+            Button("Xóa ảnh", role: .destructive) {
+                deleteCurrentPhoto()
+            }
+            Button("Hủy", role: .cancel) {}
+        } message: {
+            if let job = currentJob, job.isUploaded {
+                Text("Ảnh sẽ được chuyển vào Thùng rác trên Google Drive và xóa khỏi ứng dụng.")
+            } else {
+                Text("Ảnh đang chờ tải lên sẽ bị xóa khỏi máy.")
+            }
+        }
+    }
+
+    private func deleteCurrentPhoto() {
+        guard let job = currentJob, !isDeleting else { return }
+        isDeleting = true
+        let deletedIndex = currentIndex
+        Task {
+            let res = await store.deleteJobs([job])
+            isDeleting = false
+            guard res.deleted > 0 else { return }
+            items.removeAll { $0.id == job.id }
+            if items.isEmpty {
+                dismiss()
+            } else {
+                let nextIdx = min(deletedIndex, items.count - 1)
+                currentId = items[nextIdx].id
             }
         }
     }
@@ -178,6 +226,19 @@ struct LightboxView: View {
                 Spacer()
 
                 Button {
+                    if let job = currentJob {
+                        editingJob = job
+                    }
+                } label: {
+                    Image(systemName: "pencil.tip.crop.circle")
+                        .font(.system(size: 19))
+                        .frame(width: 44, height: 36)
+                }
+                .disabled(currentJob == nil)
+
+                Spacer()
+
+                Button {
                     showInfo = true
                 } label: {
                     Image(systemName: "info.circle")
@@ -203,9 +264,26 @@ struct LightboxView: View {
                             .frame(width: 44, height: 36)
                     }
                 }
+
+                Spacer()
+
+                Button(role: .destructive) {
+                    showDeleteConfirm = true
+                } label: {
+                    if isDeleting {
+                        ProgressView().controlSize(.small)
+                            .frame(width: 44, height: 36)
+                    } else {
+                        Image(systemName: "trash")
+                            .font(.system(size: 18))
+                            .foregroundColor(MayTheme.danger)
+                            .frame(width: 44, height: 36)
+                    }
+                }
+                .disabled(currentJob == nil || isDeleting)
             }
             .foregroundColor(.primary)
-            .padding(.horizontal, 24)
+            .padding(.horizontal, 14)
         }
         .padding(.top, 8)
         .padding(.bottom, 8)
