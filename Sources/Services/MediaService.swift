@@ -162,8 +162,21 @@ enum MediaService {
         return makeResizedJPEG(from: source, maxPixelSize: maxPixelSize, quality: 0.86)
     }
 
-    /// Decodes a UIImage off the main thread via preparingForDisplay() for zero-hitch scrolling and swiping.
-    static func decodeForDisplay(data: Data) -> UIImage? {
+    /// Decodes a UIImage off the main thread with ImageIO Retina downsampling + preparingForDisplay()
+    /// so each display bitmap uses ~8-10 MB instead of ~48 MB (eliminates swipe GPU hitches & RAM eviction).
+    static func decodeForDisplay(data: Data, maxPixelSize: Int = 1800) -> UIImage? {
+        if let source = CGImageSourceCreateWithData(data as CFData, nil) {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+            ]
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                let img = UIImage(cgImage: cgImage)
+                return img.preparingForDisplay() ?? img
+            }
+        }
         guard let image = UIImage(data: data) else { return nil }
         return image.preparingForDisplay() ?? image
     }

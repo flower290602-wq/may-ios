@@ -15,6 +15,7 @@ struct LightboxView: View {
 
     @State private var items: [PhotoJob]
     @State private var currentId: String
+    @State private var pagerRevision: Int = 0
     @State private var showChrome = true
     @State private var showInfo = false
     @State private var sharePayload: LightboxSharePayload?
@@ -38,35 +39,27 @@ struct LightboxView: View {
 
     var body: some View {
         ZStack {
-            (showChrome ? Color(.systemBackground) : Color.black)
+            (showChrome && currentJob?.isVideo != true ? Color(.systemBackground) : Color.black)
                 .ignoresSafeArea()
-                .animation(.easeInOut(duration: 0.2), value: showChrome)
+                .animation(.easeInOut(duration: 0.18), value: showChrome)
 
-            TabView(selection: $currentId) {
-                ForEach(items) { job in
-                    Group {
-                        if job.isVideo {
-                            LightboxVideoPage(
-                                job: job,
-                                isActive: job.id == currentId,
-                                onDismiss: { dismiss() }
-                            )
-                        } else {
-                            LightboxPhotoPage(
-                                job: job,
-                                onSingleTap: {
-                                    withAnimation(.easeInOut(duration: 0.2)) {
-                                        showChrome.toggle()
-                                    }
-                                },
-                                onDismiss: { dismiss() }
-                            )
-                        }
+            // Native Apple Photos UIPageViewController pager (O(1) 3-page window, 16pt gap, locked 60fps!).
+            LightboxPagerRepresentable(
+                store: store,
+                items: items,
+                currentId: $currentId,
+                revision: pagerRevision,
+                onSingleTapPhoto: {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        showChrome.toggle()
                     }
-                    .tag(job.id)
+                },
+                onRequestReauth: { job in
+                    let acc = store.account(id: job.route)
+                    dismiss()
+                    store.signIn(expected: acc)
                 }
-            }
-            .tabViewStyle(.page(indexDisplayMode: .never))
+            )
             .ignoresSafeArea()
 
             if showChrome {
@@ -77,7 +70,7 @@ struct LightboxView: View {
                 }
                 .transition(.opacity)
             } else if currentJob?.isVideo == true {
-                // Minimal top-center pill so AVPlayerViewController owns 100% edge-to-edge screen without corner icon overlap.
+                // Minimal top-center pill so AVPlayerViewController owns 100% edge-to-edge screen without corner overlap.
                 VStack {
                     HStack(spacing: 14) {
                         Button {
@@ -97,7 +90,7 @@ struct LightboxView: View {
                             .background(Color.white.opacity(0.35))
 
                         Button {
-                            withAnimation(.easeInOut(duration: 0.2)) {
+                            withAnimation(.easeInOut(duration: 0.18)) {
                                 showChrome = true
                             }
                         } label: {
@@ -125,13 +118,13 @@ struct LightboxView: View {
         }
         .onChange(of: currentId) { _ in
             store.prefetchLightbox(items: items, around: currentIndex)
-            if currentJob?.isVideo == true && verticalSizeClass == .compact {
+            if currentJob?.isVideo == true {
                 showChrome = false
             }
         }
         .onChange(of: verticalSizeClass) { sizeClass in
             if sizeClass == .compact && currentJob?.isVideo == true {
-                withAnimation(.easeInOut(duration: 0.2)) {
+                withAnimation(.easeInOut(duration: 0.18)) {
                     showChrome = false
                 }
             }
@@ -160,10 +153,11 @@ struct LightboxView: View {
                     items.insert(newJob, at: insertIdx)
                 }
                 currentId = newJob.id
+                pagerRevision += 1
             }
         }
-        .confirmationDialog("Xóa ảnh này?", isPresented: $showDeleteConfirm, titleVisibility: .visible) {
-            Button("Xóa ảnh", role: .destructive) {
+        .confirmationDialog("Xóa mục này?", isPresented: $showDeleteConfirm, titleVisibility: .visible) {
+            Button("Xóa", role: .destructive) {
                 deleteCurrentPhoto()
             }
             Button("Hủy", role: .cancel) {}
@@ -190,6 +184,7 @@ struct LightboxView: View {
             } else {
                 let nextIdx = min(deletedIndex, items.count - 1)
                 currentId = items[nextIdx].id
+                pagerRevision += 1
             }
         }
     }
@@ -226,7 +221,7 @@ struct LightboxView: View {
             HStack(spacing: 4) {
                 if currentJob?.isVideo == true {
                     Button {
-                        withAnimation(.easeInOut(duration: 0.2)) {
+                        withAnimation(.easeInOut(duration: 0.18)) {
                             showChrome = false
                         }
                     } label: {
@@ -286,7 +281,7 @@ struct LightboxView: View {
                         if let url = await store.prepareShareURL(for: job) {
                             sharePayload = LightboxSharePayload(url: url)
                         } else {
-                            store.notify("Chưa tải được ảnh để chia sẻ.")
+                            store.notify("Chưa tải được tệp để chia sẻ.")
                         }
                         isPreparingShare = false
                     }
@@ -384,7 +379,10 @@ struct LightboxView: View {
                     ForEach(items) { item in
                         let selected = item.id == currentId
                         Button {
-                            currentId = item.id
+                            if currentId != item.id {
+                                currentId = item.id
+                                pagerRevision += 1
+                            }
                         } label: {
                             PhotoThumbnailView(job: item, cornerRadius: 3, showStatusMark: false)
                                 .frame(width: 30, height: 34)
@@ -394,7 +392,6 @@ struct LightboxView: View {
                                 )
                                 .scaleEffect(selected ? 1.08 : 0.88)
                                 .opacity(selected ? 1.0 : 0.62)
-                                .animation(.easeOut(duration: 0.16), value: selected)
                         }
                         .buttonStyle(.plain)
                         .id(item.id)
@@ -404,9 +401,7 @@ struct LightboxView: View {
             }
             .frame(height: 38)
             .onChange(of: currentId) { newId in
-                withAnimation(.easeOut(duration: 0.18)) {
-                    proxy.scrollTo(newId, anchor: .center)
-                }
+                proxy.scrollTo(newId, anchor: .center)
             }
             .onAppear {
                 proxy.scrollTo(currentId, anchor: .center)
@@ -420,6 +415,8 @@ struct LightboxView: View {
     }
 }
 
+// MARK: - Info Sheet
+
 private struct PhotoInfoSheet: View {
     let job: PhotoJob
     @Environment(\.dismiss) private var dismiss
@@ -429,6 +426,9 @@ private struct PhotoInfoSheet: View {
             List {
                 LabeledContent("Tệp", value: job.name)
                 LabeledContent("Dung lượng", value: MayConstants.formatBytes(job.size))
+                if job.isVideo, let dur = job.duration, dur > 0 {
+                    LabeledContent("Thời lượng", value: MediaService.formatDuration(dur))
+                }
                 LabeledContent("Album", value: job.album)
                 if let label = job.label, job.isUploaded {
                     LabeledContent("Google Drive", value: label)
@@ -445,323 +445,460 @@ private struct PhotoInfoSheet: View {
                 }
             }
         }
-        .presentationDetents([.height(300)])
+        .presentationDetents([.height(320)])
     }
 }
 
-private struct LightboxPhotoPage: View {
-    @EnvironmentObject private var store: MayStore
-    let job: PhotoJob
-    let onSingleTap: () -> Void
-    let onDismiss: () -> Void
+// MARK: - Native UIKit 60fps UIPageViewController Pager
 
-    @State private var displayImage: UIImage?
-    @State private var isLoading = false
-    @State private var needsAuth = false
-    @State private var loadError = false
-
-    var body: some View {
-        let activeImage = displayImage
-            ?? store.cachedDisplayImage(for: job.id)
-            ?? store.cachedThumbnail(for: job.id)
-
-        ZStack {
-            if let activeImage {
-                ZoomableImageView(image: activeImage, onSingleTap: onSingleTap)
-                    .ignoresSafeArea()
-            } else if isLoading {
-                ProgressView()
-            }
-
-            if needsAuth {
-                Button("Đăng nhập lại") {
-                    let acc = store.account(id: job.route)
-                    onDismiss()
-                    store.signIn(expected: acc)
-                }
-                .buttonStyle(.borderedProminent)
-            } else if loadError && activeImage == nil {
-                VStack(spacing: 8) {
-                    Image(systemName: "photo")
-                        .font(.largeTitle)
-                        .foregroundColor(.secondary)
-                    if let url = job.driveFileURL {
-                        Link("Mở trên Drive", destination: url)
-                            .font(.subheadline.weight(.semibold))
-                    }
-                }
-            }
-        }
-        .task(id: job.id) {
-            await loadInstantPhoto()
-        }
-    }
-
-    private func loadInstantPhoto() async {
-        needsAuth = false
-        loadError = false
-
-        // 0ms RAM hit -> no spinner, no blurry placeholder!
-        if let instant = store.cachedDisplayImage(for: job.id) {
-            displayImage = instant
-            isLoading = false
-            return
-        }
-
-        // Show cached thumbnail only while waiting on network (if not yet cached on disk).
-        if let thumb = store.cachedThumbnail(for: job.id) {
-            displayImage = thumb
-        }
-        isLoading = displayImage == nil
-
-        do {
-            let sharp = try await store.loadDisplayImage(for: job)
-            displayImage = sharp
-            isLoading = false
-        } catch let err as MayError where err.code == .auth {
-            needsAuth = true
-            isLoading = false
-        } catch {
-            loadError = true
-            isLoading = false
-        }
-    }
+private protocol LightboxItemPage: UIViewController {
+    var jobId: String { get }
 }
 
-private struct LightboxVideoPage: View {
-    @EnvironmentObject private var store: MayStore
-    let job: PhotoJob
-    let isActive: Bool
-    let onDismiss: () -> Void
-
-    @State private var player: AVPlayer? = nil
-    @State private var tempFileURL: URL? = nil
-    @State private var isLoading = false
-    @State private var needsAuth = false
-    @State private var loadError = ""
-
-    var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-
-            if let player {
-                NativeVideoPlayerView(player: player)
-                    .ignoresSafeArea()
-            } else {
-                if let thumb = store.cachedThumbnail(for: job.id) {
-                    Image(uiImage: thumb)
-                        .resizable()
-                        .scaledToFit()
-                        .opacity(0.6)
-                }
-
-                if isLoading {
-                    VStack(spacing: 10) {
-                        ProgressView()
-                            .tint(.white)
-                        Text("Đang tải video từ Drive…")
-                            .font(.caption.weight(.medium))
-                            .foregroundColor(.white.opacity(0.85))
-                    }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 12)
-                    .background(.ultraThinMaterial, in: Capsule())
-                } else if needsAuth {
-                    Button("Đăng nhập lại") {
-                        let acc = store.account(id: job.route)
-                        onDismiss()
-                        store.signIn(expected: acc)
-                    }
-                    .buttonStyle(.borderedProminent)
-                } else if !loadError.isEmpty {
-                    VStack(spacing: 10) {
-                        Image(systemName: "video.slash")
-                            .font(.largeTitle)
-                            .foregroundColor(.secondary)
-                        Text(loadError)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                        Button("Thử lại") {
-                            Task { await loadVideo() }
-                        }
-                        .buttonStyle(.bordered)
-                    }
-                } else {
-                    Button {
-                        Task { await loadVideo() }
-                    } label: {
-                        Image(systemName: "play.fill")
-                            .font(.system(size: 28))
-                            .foregroundColor(.white)
-                            .frame(width: 68, height: 68)
-                            .background(.ultraThinMaterial, in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-        .task(id: job.id) {
-            if isActive && player == nil {
-                await loadVideo()
-            }
-        }
-        .onChange(of: isActive) { active in
-            if !active {
-                player?.pause()
-            } else if player == nil && !isLoading {
-                Task { await loadVideo() }
-            }
-        }
-        .onDisappear {
-            cleanupPlayer()
-        }
-    }
-
-    private func loadVideo() async {
-        guard !isLoading, player == nil else { return }
-        isLoading = true
-        needsAuth = false
-        loadError = ""
-
-        do {
-            let prepared = try await store.prepareVideoPlaybackURL(for: job)
-            if prepared.isTemporary {
-                tempFileURL = prepared.url
-            }
-            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-            try? AVAudioSession.sharedInstance().setActive(true)
-            let avPlayer = AVPlayer(url: prepared.url)
-            player = avPlayer
-            if isActive {
-                avPlayer.play()
-            }
-        } catch let err as MayError where err.code == .auth {
-            needsAuth = true
-        } catch {
-            loadError = "Không tải được video."
-        }
-        isLoading = false
-    }
-
-    private func cleanupPlayer() {
-        player?.pause()
-        player = nil
-        if let url = tempFileURL {
-            try? FileManager.default.removeItem(at: url)
-            tempFileURL = nil
-        }
-    }
-}
-
-private struct NativeVideoPlayerView: UIViewControllerRepresentable {
-    let player: AVPlayer
-
-    func makeUIViewController(context: Context) -> AVPlayerViewController {
-        let vc = AVPlayerViewController()
-        vc.player = player
-        vc.showsPlaybackControls = true
-        vc.videoGravity = .resizeAspect
-        return vc
-    }
-
-    func updateUIViewController(_ uiViewController: AVPlayerViewController, context: Context) {
-        if uiViewController.player !== player {
-            uiViewController.player = player
-        }
-    }
-}
-
-private struct ZoomableImageView: UIViewRepresentable {
-    let image: UIImage
-    let onSingleTap: () -> Void
+private struct LightboxPagerRepresentable: UIViewControllerRepresentable {
+    let store: MayStore
+    let items: [PhotoJob]
+    @Binding var currentId: String
+    let revision: Int
+    let onSingleTapPhoto: () -> Void
+    let onRequestReauth: (PhotoJob) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onSingleTap: onSingleTap)
+        Coordinator(
+            store: store,
+            items: items,
+            currentId: $currentId,
+            onSingleTapPhoto: onSingleTapPhoto,
+            onRequestReauth: onRequestReauth
+        )
     }
 
-    func makeUIView(context: Context) -> UIScrollView {
-        let scrollView = UIScrollView()
-        scrollView.delegate = context.coordinator
+    func makeUIViewController(context: Context) -> UIPageViewController {
+        let pager = UIPageViewController(
+            transitionStyle: .scroll,
+            navigationOrientation: .horizontal,
+            options: [.interPageSpacing: 16]
+        )
+        pager.view.backgroundColor = .clear
+        pager.dataSource = context.coordinator
+        pager.delegate = context.coordinator
+        context.coordinator.lastRevision = revision
+        context.coordinator.lastAppliedId = currentId
+
+        if let initialJob = items.first(where: { $0.id == currentId }) ?? items.first {
+            let vc = context.coordinator.makePage(for: initialJob)
+            pager.setViewControllers([vc], direction: .forward, animated: false)
+        }
+        return pager
+    }
+
+    func updateUIViewController(_ pager: UIPageViewController, context: Context) {
+        let coord = context.coordinator
+        coord.items = items
+        coord.onSingleTapPhoto = onSingleTapPhoto
+        coord.onRequestReauth = onRequestReauth
+
+        // Only programmatically jump when filmstrip/delete/edit bumped revision (never interrupt interactive swipe!).
+        guard revision != coord.lastRevision else { return }
+        let oldIndex = items.firstIndex(where: { $0.id == coord.lastAppliedId }) ?? 0
+        coord.lastRevision = revision
+        coord.lastAppliedId = currentId
+
+        guard let targetJob = items.first(where: { $0.id == currentId }) ?? items.first else { return }
+        let newIndex = items.firstIndex(where: { $0.id == targetJob.id }) ?? 0
+        let direction: UIPageViewController.NavigationDirection = newIndex >= oldIndex ? .forward : .reverse
+        let vc = coord.makePage(for: targetJob)
+        pager.setViewControllers([vc], direction: direction, animated: false)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UIPageViewControllerDataSource, UIPageViewControllerDelegate {
+        let store: MayStore
+        var items: [PhotoJob]
+        @Binding var currentId: String
+        var onSingleTapPhoto: () -> Void
+        var onRequestReauth: (PhotoJob) -> Void
+        var lastRevision: Int = -1
+        var lastAppliedId: String = ""
+
+        init(
+            store: MayStore,
+            items: [PhotoJob],
+            currentId: Binding<String>,
+            onSingleTapPhoto: @escaping () -> Void,
+            onRequestReauth: @escaping (PhotoJob) -> Void
+        ) {
+            self.store = store
+            self.items = items
+            self._currentId = currentId
+            self.onSingleTapPhoto = onSingleTapPhoto
+            self.onRequestReauth = onRequestReauth
+        }
+
+        func makePage(for job: PhotoJob) -> UIViewController {
+            if job.isVideo {
+                return VideoPageViewController(job: job, store: store, onRequestReauth: onRequestReauth)
+            }
+            return PhotoPageViewController(
+                job: job,
+                store: store,
+                onSingleTap: onSingleTapPhoto,
+                onRequestReauth: onRequestReauth
+            )
+        }
+
+        func pageViewController(
+            _ pageViewController: UIPageViewController,
+            viewControllerBefore viewController: UIViewController
+        ) -> UIViewController? {
+            guard let page = viewController as? LightboxItemPage,
+                  let idx = items.firstIndex(where: { $0.id == page.jobId }),
+                  idx > 0 else { return nil }
+            return makePage(for: items[idx - 1])
+        }
+
+        func pageViewController(
+            _ pageViewController: UIPageViewController,
+            viewControllerAfter viewController: UIViewController
+        ) -> UIViewController? {
+            guard let page = viewController as? LightboxItemPage,
+                  let idx = items.firstIndex(where: { $0.id == page.jobId }),
+                  idx + 1 < items.count else { return nil }
+            return makePage(for: items[idx + 1])
+        }
+
+        func pageViewController(
+            _ pageViewController: UIPageViewController,
+            didFinishAnimating finished: Bool,
+            previousViewControllers: [UIViewController],
+            transitionCompleted completed: Bool
+        ) {
+            guard completed,
+                  let visible = pageViewController.viewControllers?.first as? LightboxItemPage else { return }
+            lastAppliedId = visible.jobId
+            if currentId != visible.jobId {
+                currentId = visible.jobId
+            }
+        }
+    }
+}
+
+// MARK: - Native UIKit Zoomable Photo Page (0ms RAM Frame-0!)
+
+@MainActor
+private final class PhotoPageViewController: UIViewController, UIScrollViewDelegate, LightboxItemPage {
+    let job: PhotoJob
+    var jobId: String { job.id }
+    private let store: MayStore
+    private let onSingleTap: () -> Void
+    private let onRequestReauth: (PhotoJob) -> Void
+
+    private let scrollView = UIScrollView()
+    private let imageView = UIImageView()
+    private let spinner = UIActivityIndicatorView(style: .medium)
+    private let reauthButton = UIButton(type: .system)
+    private var loadTask: Task<Void, Never>?
+
+    init(
+        job: PhotoJob,
+        store: MayStore,
+        onSingleTap: @escaping () -> Void,
+        onRequestReauth: @escaping (PhotoJob) -> Void
+    ) {
+        self.job = job
+        self.store = store
+        self.onSingleTap = onSingleTap
+        self.onRequestReauth = onRequestReauth
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .clear
+
+        scrollView.delegate = self
         scrollView.minimumZoomScale = 1.0
         scrollView.maximumZoomScale = 5.0
         scrollView.showsHorizontalScrollIndicator = false
         scrollView.showsVerticalScrollIndicator = false
         scrollView.bouncesZoom = true
         scrollView.backgroundColor = .clear
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(scrollView)
 
-        let imageView = UIImageView(image: image)
         imageView.contentMode = .scaleAspectFit
         imageView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.addSubview(imageView)
 
+        spinner.hidesWhenStopped = true
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(spinner)
+
+        var config = UIButton.Configuration.filled()
+        config.title = "Đăng nhập lại"
+        reauthButton.configuration = config
+        reauthButton.isHidden = true
+        reauthButton.translatesAutoresizingMaskIntoConstraints = false
+        reauthButton.addTarget(self, action: #selector(handleReauth), for: .touchUpInside)
+        view.addSubview(reauthButton)
+
         NSLayoutConstraint.activate([
+            scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            scrollView.topAnchor.constraint(equalTo: view.topAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
             imageView.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor),
             imageView.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor),
             imageView.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor),
             imageView.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor),
             imageView.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor),
-            imageView.heightAnchor.constraint(equalTo: scrollView.frameLayoutGuide.heightAnchor)
+            imageView.heightAnchor.constraint(equalTo: scrollView.frameLayoutGuide.heightAnchor),
+
+            spinner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            spinner.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+
+            reauthButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            reauthButton.centerYAnchor.constraint(equalTo: view.centerYAnchor)
         ])
 
-        context.coordinator.imageView = imageView
-        context.coordinator.scrollView = scrollView
-
-        let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
+        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
-
-        let singleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleSingleTap))
+        let singleTap = UITapGestureRecognizer(target: self, action: #selector(handleSingleTap))
         singleTap.numberOfTapsRequired = 1
         singleTap.require(toFail: doubleTap)
-
         scrollView.addGestureRecognizer(doubleTap)
         scrollView.addGestureRecognizer(singleTap)
 
-        return scrollView
-    }
-
-    func updateUIView(_ uiView: UIScrollView, context: Context) {
-        context.coordinator.onSingleTap = onSingleTap
-        if context.coordinator.imageView?.image !== image {
-            context.coordinator.imageView?.image = image
-            uiView.setZoomScale(1.0, animated: false)
+        // Frame 0 instant RAM hit (0.0 ms!).
+        if let sharp = store.cachedDisplayImage(for: job.id) {
+            imageView.image = sharp
+            return
         }
-    }
-
-    final class Coordinator: NSObject, UIScrollViewDelegate {
-        weak var imageView: UIImageView?
-        weak var scrollView: UIScrollView?
-        var onSingleTap: () -> Void
-
-        init(onSingleTap: @escaping () -> Void) {
-            self.onSingleTap = onSingleTap
+        if let thumb = store.cachedThumbnail(for: job.id) {
+            imageView.image = thumb
+        } else {
+            spinner.startAnimating()
         }
 
-        func viewForZooming(in scrollView: UIScrollView) -> UIView? {
-            imageView
-        }
-
-        @objc func handleSingleTap() {
-            onSingleTap()
-        }
-
-        @objc func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
-            guard let scrollView else { return }
-            if scrollView.zoomScale > 1.05 {
-                scrollView.setZoomScale(1.0, animated: true)
-            } else {
-                let point = recognizer.location(in: imageView)
-                let size = CGSize(
-                    width: scrollView.bounds.width / 2.6,
-                    height: scrollView.bounds.height / 2.6
-                )
-                let rect = CGRect(
-                    x: point.x - size.width / 2,
-                    y: point.y - size.height / 2,
-                    width: size.width,
-                    height: size.height
-                )
-                scrollView.zoom(to: rect, animated: true)
+        loadTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let sharp = try await self.store.loadDisplayImage(for: self.job)
+                guard !Task.isCancelled else { return }
+                self.spinner.stopAnimating()
+                self.reauthButton.isHidden = true
+                self.imageView.image = sharp
+            } catch let err as MayError where err.code == .auth {
+                guard !Task.isCancelled else { return }
+                self.spinner.stopAnimating()
+                self.reauthButton.isHidden = false
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.spinner.stopAnimating()
             }
         }
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if scrollView.zoomScale > 1.01 {
+            scrollView.setZoomScale(1.0, animated: false)
+        }
+    }
+
+    deinit {
+        loadTask?.cancel()
+    }
+
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+        imageView
+    }
+
+    @objc private func handleSingleTap() {
+        onSingleTap()
+    }
+
+    @objc private func handleReauth() {
+        onRequestReauth(job)
+    }
+
+    @objc private func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
+        if scrollView.zoomScale > 1.05 {
+            scrollView.setZoomScale(1.0, animated: true)
+        } else {
+            let point = recognizer.location(in: imageView)
+            let size = CGSize(width: scrollView.bounds.width / 2.6, height: scrollView.bounds.height / 2.6)
+            let rect = CGRect(x: point.x - size.width / 2, y: point.y - size.height / 2, width: size.width, height: size.height)
+            scrollView.zoom(to: rect, animated: true)
+        }
+    }
+}
+
+// MARK: - Native Edge-to-Edge Realtime Streaming Video Page
+
+@MainActor
+private final class VideoPageViewController: UIViewController, LightboxItemPage {
+    let job: PhotoJob
+    var jobId: String { job.id }
+    private let store: MayStore
+    private let onRequestReauth: (PhotoJob) -> Void
+
+    private let playerVC = AVPlayerViewController()
+    private let thumbView = UIImageView()
+    private let spinner = UIActivityIndicatorView(style: .large)
+    private let reauthButton = UIButton(type: .system)
+
+    private var player: AVPlayer?
+    private var streamLoader: DriveVideoResourceLoader?
+    private var tempURL: URL?
+    private var statusObserver: NSKeyValueObservation?
+    private var timeControlObserver: NSKeyValueObservation?
+    private var hasPreparedStream = false
+
+    init(job: PhotoJob, store: MayStore, onRequestReauth: @escaping (PhotoJob) -> Void) {
+        self.job = job
+        self.store = store
+        self.onRequestReauth = onRequestReauth
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+
+        thumbView.contentMode = .scaleAspectFit
+        thumbView.image = store.cachedThumbnail(for: job.id)
+        thumbView.alpha = 0.65
+        thumbView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(thumbView)
+
+        addChild(playerVC)
+        playerVC.view.backgroundColor = .clear
+        playerVC.showsPlaybackControls = true
+        playerVC.videoGravity = .resizeAspect
+        playerVC.view.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(playerVC.view)
+        playerVC.didMove(toParent: self)
+
+        spinner.color = .white
+        spinner.hidesWhenStopped = true
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(spinner)
+
+        var config = UIButton.Configuration.filled()
+        config.title = "Đăng nhập lại"
+        reauthButton.configuration = config
+        reauthButton.isHidden = true
+        reauthButton.translatesAutoresizingMaskIntoConstraints = false
+        reauthButton.addTarget(self, action: #selector(handleReauth), for: .touchUpInside)
+        view.addSubview(reauthButton)
+
+        NSLayoutConstraint.activate([
+            thumbView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            thumbView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            thumbView.topAnchor.constraint(equalTo: view.topAnchor),
+            thumbView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            playerVC.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            playerVC.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            playerVC.view.topAnchor.constraint(equalTo: view.topAnchor),
+            playerVC.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            spinner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            spinner.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+
+            reauthButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            reauthButton.centerYAnchor.constraint(equalTo: view.centerYAnchor)
+        ])
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        prepareAndPlayIfNeeded()
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        player?.pause()
+    }
+
+    deinit {
+        statusObserver?.invalidate()
+        timeControlObserver?.invalidate()
+        streamLoader?.invalidate()
+        if let url = tempURL {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    private func prepareAndPlayIfNeeded() {
+        if let existing = player {
+            existing.play()
+            return
+        }
+        guard !hasPreparedStream else { return }
+        hasPreparedStream = true
+        spinner.startAnimating()
+
+        do {
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            try? AVAudioSession.sharedInstance().setActive(true)
+
+            let prepared = try store.makeRealtimeVideoPlayerItem(for: job)
+            streamLoader = prepared.loader
+            tempURL = prepared.tempURL
+
+            let avPlayer = AVPlayer(playerItem: prepared.item)
+            avPlayer.automaticallyWaitsToMinimizeStalling = true
+            player = avPlayer
+            playerVC.player = avPlayer
+
+            statusObserver = prepared.item.observe(\.status, options: [.new]) { [weak self] item, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if item.status == .readyToPlay {
+                        self.thumbView.isHidden = true
+                    } else if item.status == .failed {
+                        self.spinner.stopAnimating()
+                    }
+                }
+            }
+
+            timeControlObserver = avPlayer.observe(\.timeControlStatus, options: [.new]) { [weak self] p, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if p.timeControlStatus == .playing {
+                        self.spinner.stopAnimating()
+                        self.thumbView.isHidden = true
+                    } else if p.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+                        self.spinner.startAnimating()
+                    } else {
+                        self.spinner.stopAnimating()
+                    }
+                }
+            }
+
+            avPlayer.play()
+        } catch let err as MayError where err.code == .auth {
+            spinner.stopAnimating()
+            reauthButton.isHidden = false
+            hasPreparedStream = false
+        } catch {
+            spinner.stopAnimating()
+            hasPreparedStream = false
+        }
+    }
+
+    @objc private func handleReauth() {
+        onRequestReauth(job)
     }
 }

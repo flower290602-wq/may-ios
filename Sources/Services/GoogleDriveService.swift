@@ -226,6 +226,15 @@ actor GoogleDriveService {
         return try await renew(accountId: account.id, clientID: clientID)
     }
 
+    func freshAccessToken(for account: DriveAccount, clientID: String, forceRefresh: Bool = false) async throws -> String {
+        if forceRefresh && account.remembered {
+            let renewed = try await renew(accountId: account.id, clientID: clientID)
+            return renewed.token
+        }
+        let grant = try await freshGrant(for: account, clientID: clientID)
+        return grant.token
+    }
+
     func fetchProfile(using grant: AccessGrant) async throws -> DriveAccount {
         let url = URL(string: "\(apiBase)/about?fields=user(permissionId,emailAddress,displayName),storageQuota(limit,usage)")!
         let (data, _) = try await googleRequest(grant: grant, url: url)
@@ -606,6 +615,29 @@ actor GoogleDriveService {
             try? FileManager.default.removeItem(at: destinationURL)
         }
         try FileManager.default.moveItem(at: tempURL, to: destinationURL)
+    }
+
+    /// Fetches a fast Drive-generated Retina preview (~150-250 KB at 1600px) for near-instant Lightbox loading.
+    /// Falls back cleanly to nil so callers can download the original file when needed.
+    func downloadDisplayPreviewData(account: DriveAccount, clientID: String, fileId: String, maxEdge: Int = 1600) async throws -> Data? {
+        guard let encoded = fileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let metaURL = URL(string: "\(apiBase)/files/\(encoded)?fields=thumbnailLink") else {
+            return nil
+        }
+        let (metaData, _) = try await callDrive(account: account, clientID: clientID, url: metaURL)
+        let meta = try JSONDecoder().decode(DriveFileMetadata.self, from: metaData)
+        guard let rawLink = meta.thumbnailLink, !rawLink.isEmpty else {
+            return nil
+        }
+        let upgraded: String
+        if let range = rawLink.range(of: #"=s\d+$"#, options: .regularExpression) {
+            upgraded = rawLink.replacingCharacters(in: range, with: "=s\(maxEdge)")
+        } else {
+            upgraded = rawLink
+        }
+        guard let previewURL = URL(string: upgraded) else { return nil }
+        let (previewData, _) = try await callDrive(account: account, clientID: clientID, url: previewURL)
+        return previewData.count > 1024 ? previewData : nil
     }
 
     /// Fetches a lightweight Drive-generated thumbnail (~15-30 KB) without downloading full photos or videos.

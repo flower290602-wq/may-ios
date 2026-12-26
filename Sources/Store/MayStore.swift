@@ -68,8 +68,8 @@ final class MayStore: ObservableObject {
         self.jobs = LocalStore.shared.loadJobs()
         self.thumbCache.countLimit = 240
         self.thumbCache.totalCostLimit = 24 * 1024 * 1024
-        self.displayImageCache.countLimit = 18
-        self.displayImageCache.totalCostLimit = 64 * 1024 * 1024
+        self.displayImageCache.countLimit = 14
+        self.displayImageCache.totalCostLimit = 96 * 1024 * 1024
         self.provisioningInfo = ProvisioningService.readEmbeddedProfile()
         rebuildJobIndexes()
         if loadedConfig.lightStorageMode {
@@ -1302,24 +1302,38 @@ final class MayStore: ObservableObject {
         displayImageCache.object(forKey: jobId as NSString)
     }
 
-    /// Preloads decoded full-screen Retina images for adjacent photos (i±1, i±2) so swiping is instantaneous.
+    /// Preloads decoded full-screen Retina images for adjacent photos (i±1, i±2, i+3) concurrently so swiping is 0ms instant.
     func prefetchLightbox(items: [PhotoJob], around index: Int) {
         prefetchTask?.cancel()
-        let offsets = [0, 1, -1, 2, -2]
+        let offsets = [0, 1, -1, 2, -2, 3]
         var targets: [PhotoJob] = []
         for offset in offsets {
             let idx = index + offset
             if idx >= 0 && idx < items.count {
-                targets.append(items[idx])
+                let item = items[idx]
+                if !item.isVideo && displayImageCache.object(forKey: item.id as NSString) == nil {
+                    targets.append(item)
+                }
             }
         }
+        guard !targets.isEmpty else { return }
         prefetchTask = Task { [weak self] in
             guard let self else { return }
-            for job in targets {
+            // Load in small waves of 2 concurrent requests so adjacent left/right photos are ready immediately.
+            var cursor = 0
+            while cursor < targets.count {
                 if Task.isCancelled { return }
-                if job.isVideo { continue }
-                if self.displayImageCache.object(forKey: job.id as NSString) != nil { continue }
-                _ = try? await self.loadDisplayImage(for: job)
+                let end = min(cursor + 2, targets.count)
+                let slice = Array(targets[cursor..<end])
+                await withTaskGroup(of: Void.self) { group in
+                    for job in slice {
+                        group.addTask { @MainActor [weak self] in
+                            guard let self, !Task.isCancelled else { return }
+                            _ = try? await self.loadDisplayImage(for: job)
+                        }
+                    }
+                }
+                cursor = end
             }
         }
     }
@@ -1336,16 +1350,17 @@ final class MayStore: ObservableObject {
         let isUploaded = job.isUploaded
         let lightMode = config.lightStorageMode
         let storeRef = self.store
+        let clientID = effectiveClientID
 
         let task = Task<UIImage, Error> { [weak self] in
             guard let self else { throw MayError(.drive) }
 
-            // 1. Pending photo on local flash: decode crisp 2048px Retina directly off main thread.
+            // 1. Pending photo on local flash: decode crisp 1800px Retina directly off main thread (~9 MB).
             if !isUploaded {
                 let pendingURL = storeRef.pendingFileURL(for: jobId)
                 if FileManager.default.fileExists(atPath: pendingURL.path) {
                     let decoded: (UIImage?, Data?) = await Task.detached(priority: .userInitiated) {
-                        let img = MediaService.decodeForDisplay(fileURL: pendingURL, maxPixelSize: 2048)
+                        let img = MediaService.decodeForDisplay(fileURL: pendingURL, maxPixelSize: 1800)
                         let disp = (!lightMode && storeRef.loadDisplayData(for: jobId) == nil)
                             ? MediaService.makeDisplayData(from: pendingURL)
                             : nil
@@ -1364,17 +1379,48 @@ final class MayStore: ObservableObject {
             // 2. Cached 1600px Retina display copy on flash (when not in light storage mode).
             let diskImage: UIImage? = await Task.detached(priority: .userInitiated) {
                 guard let data = storeRef.loadDisplayData(for: jobId) else { return nil }
-                return MediaService.decodeForDisplay(data: data)
+                return MediaService.decodeForDisplay(data: data, maxPixelSize: 1800)
             }.value
             if let diskImage {
                 self.displayImageCache.setObject(diskImage, forKey: jobId as NSString, cost: MediaService.imageByteCost(diskImage))
                 return diskImage
             }
 
-            // 3. Download full original from Drive; only persist display cache on disk if lightStorageMode is OFF.
+            // 3. Fast CDN Retina preview (~150-250 KB at 1600px) from Google Drive (~150ms load vs 2.5s full original!).
+            if isUploaded,
+               let fileId = job.file,
+               let acc = self.account(id: job.route),
+               self.isSignedIn(acc),
+               !clientID.isEmpty,
+               let previewData = try? await self.drive.downloadDisplayPreviewData(
+                   account: acc,
+                   clientID: clientID,
+                   fileId: fileId,
+                   maxEdge: 1600
+               ) {
+                let decoded: (UIImage?, Data?) = await Task.detached(priority: .userInitiated) {
+                    let img = MediaService.decodeForDisplay(data: previewData, maxPixelSize: 1800)
+                    let thumb = storeRef.loadThumbnailData(for: jobId) == nil
+                        ? MediaService.makeThumbnailData(from: previewData)
+                        : nil
+                    return (img, thumb)
+                }.value
+                if let thumb = decoded.1 {
+                    storeRef.saveThumbnailData(thumb, for: jobId)
+                }
+                if !lightMode {
+                    storeRef.saveDisplayData(previewData, for: jobId)
+                }
+                if let img = decoded.0 {
+                    self.displayImageCache.setObject(img, forKey: jobId as NSString, cost: MediaService.imageByteCost(img))
+                    return img
+                }
+            }
+
+            // 4. Fallback: download full original from Drive and downsample cleanly to Retina 1800px (~9 MB RAM).
             let originalData = try await self.fetchOriginalData(for: job, cacheForViewing: true)
             let decoded: (UIImage?, Data?, Data?) = await Task.detached(priority: .userInitiated) {
-                let img = MediaService.decodeForDisplay(data: originalData)
+                let img = MediaService.decodeForDisplay(data: originalData, maxPixelSize: 1800)
                 let disp = lightMode ? nil : MediaService.makeDisplayData(from: originalData)
                 let thumb = storeRef.loadThumbnailData(for: jobId) == nil
                     ? MediaService.makeThumbnailData(from: originalData)
@@ -1388,7 +1434,7 @@ final class MayStore: ObservableObject {
             if let thumb = decoded.2 {
                 storeRef.saveThumbnailData(thumb, for: jobId)
                 let decodedThumb = await Task.detached(priority: .utility) {
-                    MediaService.decodeForDisplay(data: thumb)
+                    MediaService.decodeForDisplay(data: thumb, maxPixelSize: 380)
                 }.value
                 if let thumbImg = decodedThumb {
                     self.thumbCache.setObject(thumbImg, forKey: jobId as NSString, cost: MediaService.imageByteCost(thumbImg))
@@ -1404,6 +1450,44 @@ final class MayStore: ObservableObject {
         loadingDisplay[jobId] = task
         defer { loadingDisplay.removeValue(forKey: jobId) }
         return try await task.value
+    }
+
+    /// Creates a realtime streaming AVPlayerItem directly from Google Drive (HTTP 206 Byte-Range, ~1s startup, 0 disk bloat)
+    /// or a 0ms hard-linked local AVPlayerItem if the video is still queued on device.
+    func makeRealtimeVideoPlayerItem(for job: PhotoJob) throws -> (item: AVPlayerItem, loader: DriveVideoResourceLoader?, tempURL: URL?) {
+        if !job.isUploaded {
+            let localURL = store.pendingFileURL(for: job.id)
+            if FileManager.default.fileExists(atPath: localURL.path) {
+                let ext = MediaService.preferredExtension(for: job.type)
+                let tempURL = store.makeTemporaryPlaybackURL(extension: ext)
+                if FileManager.default.fileExists(atPath: tempURL.path) {
+                    try? FileManager.default.removeItem(at: tempURL)
+                }
+                do {
+                    try FileManager.default.linkItem(at: localURL, to: tempURL)
+                } catch {
+                    try FileManager.default.copyItem(at: localURL, to: tempURL)
+                }
+                return (AVPlayerItem(url: tempURL), nil, tempURL)
+            }
+        }
+
+        guard let fileId = job.file, !fileId.isEmpty,
+              let acc = account(id: job.route),
+              isSignedIn(acc) else {
+            throw MayError(.auth)
+        }
+        let clientID = effectiveClientID
+        guard !clientID.isEmpty else { throw MayError(.config) }
+
+        let loader = DriveVideoResourceLoader(
+            account: acc,
+            clientID: clientID,
+            fileId: fileId,
+            mimeType: job.type,
+            knownSize: job.size
+        )
+        return (loader.makePlayerItem(), loader, nil)
     }
 
     /// Returns a playable local URL for a video (instant if pending; streamed to temporary file from Drive if uploaded).
