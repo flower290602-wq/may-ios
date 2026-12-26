@@ -141,26 +141,29 @@ private final class CameraSessionController: NSObject, @unchecked Sendable {
             self.mode = newMode
             self.setTorchLocked(false)
             self.session.beginConfiguration()
-            let targetPreset: AVCaptureSession.Preset = (newMode == .video) ? .high : .photo
-            if self.session.canSetSessionPreset(targetPreset) {
-                self.session.sessionPreset = targetPreset
-            }
-            if newMode == .video && attachAudio {
-                self.attachAudioIfPossibleLocked()
-            } else if newMode == .photo {
+            if newMode == .video {
+                if self.session.canSetSessionPreset(.hd1920x1080) {
+                    self.session.sessionPreset = .hd1920x1080
+                } else if self.session.canSetSessionPreset(.high) {
+                    self.session.sessionPreset = .high
+                }
+                if !self.session.outputs.contains(self.movieOutput), self.session.canAddOutput(self.movieOutput) {
+                    self.session.addOutput(self.movieOutput)
+                }
+                if attachAudio {
+                    self.attachAudioIfPossibleLocked()
+                }
+            } else {
                 self.detachAudioLocked()
+                if self.session.outputs.contains(self.movieOutput) {
+                    self.session.removeOutput(self.movieOutput)
+                }
+                if self.session.canSetSessionPreset(.photo) {
+                    self.session.sessionPreset = .photo
+                }
             }
             self.session.commitConfiguration()
             completion(.success(self.currentCapabilitiesLocked()))
-        }
-    }
-
-    func ensureAudioAttached() {
-        queue.async {
-            guard self.mode == .video, self.audioInput == nil else { return }
-            self.session.beginConfiguration()
-            self.attachAudioIfPossibleLocked()
-            self.session.commitConfiguration()
         }
     }
 
@@ -367,9 +370,11 @@ private final class CameraSessionController: NSObject, @unchecked Sendable {
         session.beginConfiguration()
         defer { session.commitConfiguration() }
 
-        let preset: AVCaptureSession.Preset = (targetMode == .video) ? .high : .photo
+        let preset: AVCaptureSession.Preset = (targetMode == .video) ? .hd1920x1080 : .photo
         if session.canSetSessionPreset(preset) {
             session.sessionPreset = preset
+        } else if targetMode == .video, session.canSetSessionPreset(.high) {
+            session.sessionPreset = .high
         }
 
         if let existing = videoInput {
@@ -385,14 +390,17 @@ private final class CameraSessionController: NSObject, @unchecked Sendable {
         if !session.outputs.contains(photoOutput), session.canAddOutput(photoOutput) {
             session.addOutput(photoOutput)
         }
-        if !session.outputs.contains(movieOutput), session.canAddOutput(movieOutput) {
-            session.addOutput(movieOutput)
-        }
 
         if targetMode == .video {
+            if !session.outputs.contains(movieOutput), session.canAddOutput(movieOutput) {
+                session.addOutput(movieOutput)
+            }
             attachAudioIfPossibleLocked()
         } else {
             detachAudioLocked()
+            if session.outputs.contains(movieOutput) {
+                session.removeOutput(movieOutput)
+            }
         }
 
         try? device.lockForConfiguration()
@@ -428,6 +436,7 @@ final class CameraEngine: ObservableObject {
     @Published var maxZoomFactor: CGFloat = 5.0
     @Published var isCapturing = false
     @Published var isRecording = false
+    @Published var isSwitchingMode = false
     @Published var recordingSeconds: Int = 0
     @Published var focusPoint: CGPoint? = nil
     @Published var errorMessage: String = ""
@@ -492,30 +501,36 @@ final class CameraEngine: ObservableObject {
     }
 
     func selectMode(_ newMode: CameraCaptureMode) {
-        guard newMode != captureMode, !isRecording, !isCapturing else { return }
+        guard newMode != captureMode, !isRecording, !isCapturing, !isSwitchingMode else { return }
         captureMode = newMode
+        isSwitchingMode = true
 
-        if newMode == .video {
-            let audioStatus = AVCaptureDevice.authorizationStatus(for: .audio)
-            if audioStatus == .notDetermined {
-                AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
-                    Task { @MainActor [weak self] in
-                        if granted {
-                            self?.controller.ensureAudioAttached()
+        Task { [weak self] in
+            guard let self else { return }
+            var attachAudio = false
+            if newMode == .video {
+                let audioStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+                if audioStatus == .authorized {
+                    attachAudio = true
+                } else if audioStatus == .notDetermined {
+                    attachAudio = await withCheckedContinuation { cont in
+                        AVCaptureDevice.requestAccess(for: .audio) { granted in
+                            cont.resume(returning: granted)
                         }
                     }
                 }
             }
-        }
 
-        let attachAudio = (newMode == .video) && (AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)
-        controller.setMode(newMode, attachAudio: attachAudio) { [weak self] result in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if case .success(let caps) = result {
-                    self.hasFlash = caps.hasFlash
-                    self.maxZoomFactor = caps.maxZoom
-                    self.zoomFactor = 1.0
+            // Reconfigure session ONCE after any permission prompt completes.
+            self.controller.setMode(newMode, attachAudio: attachAudio) { [weak self] result in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if case .success(let caps) = result {
+                        self.hasFlash = caps.hasFlash
+                        self.maxZoomFactor = caps.maxZoom
+                        self.zoomFactor = 1.0
+                    }
+                    self.isSwitchingMode = false
                 }
             }
         }
@@ -679,27 +694,22 @@ private final class CameraPreviewUIView: UIView {
 }
 
 private struct CameraPreviewRepresentable: UIViewRepresentable {
-    @ObservedObject var engine: CameraEngine
+    let session: AVCaptureSession
+    let onFocusTap: @MainActor (CGPoint, CGPoint) -> Void
+    let onZoomChange: @MainActor (CGFloat) -> Void
+    let currentZoomProvider: @MainActor () -> CGFloat
 
     func makeUIView(context: Context) -> CameraPreviewUIView {
         let view = CameraPreviewUIView()
-        view.previewLayer.session = engine.session
-        view.onFocusTap = { devicePt, viewPt in
-            engine.focus(at: devicePt, viewPoint: viewPt)
-        }
-        view.currentZoomProvider = { [weak engine] in
-            engine?.zoomFactor ?? 1.0
-        }
-        view.onZoomChange = { factor in
-            engine.setZoom(factor)
-        }
+        view.previewLayer.session = session
+        view.onFocusTap = onFocusTap
+        view.onZoomChange = onZoomChange
+        view.currentZoomProvider = currentZoomProvider
         return view
     }
 
     func updateUIView(_ uiView: CameraPreviewUIView, context: Context) {
-        if uiView.previewLayer.session !== engine.session {
-            uiView.previewLayer.session = engine.session
-        }
+        // Never touch uiView.previewLayer.session here to avoid locking against sessionQueue reconfiguration!
     }
 }
 
@@ -837,19 +847,18 @@ struct TimemarkCameraView: View {
                     .padding(.top, 6)
                     .padding(.bottom, 10)
 
-                if engine.captureMode == .photo {
-                    Spacer(minLength: 4)
+                // Single persistent viewfinder container — never destroy/recreate AVCaptureVideoPreviewLayer when toggling mode!
+                GeometryReader { geo in
+                    let photoH = min(geo.size.height, geo.size.width * 4.0 / 3.0)
+                    let targetH = (engine.captureMode == .photo) ? photoH : geo.size.height
+
                     viewfinder
-                        .aspectRatio(3.0 / 4.0, contentMode: .fit)
-                        .frame(maxWidth: .infinity)
-                        .clipped()
-                    Spacer(minLength: 8)
-                } else {
-                    viewfinder
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .padding(.bottom, 10)
+                        .frame(width: geo.size.width, height: max(120, targetH))
+                        .clipShape(RoundedRectangle(cornerRadius: engine.captureMode == .video ? 14 : 0, style: .continuous))
+                        .frame(width: geo.size.width, height: geo.size.height, alignment: .center)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.bottom, 10)
 
                 constructionQuickBar
                     .padding(.horizontal, 14)
@@ -1021,7 +1030,18 @@ struct TimemarkCameraView: View {
                     .buttonStyle(.borderedProminent)
                 }
             } else {
-                CameraPreviewRepresentable(engine: engine)
+                CameraPreviewRepresentable(
+                    session: engine.session,
+                    onFocusTap: { devicePt, viewPt in
+                        engine.focus(at: devicePt, viewPoint: viewPt)
+                    },
+                    onZoomChange: { factor in
+                        engine.setZoom(factor)
+                    },
+                    currentZoomProvider: { [weak engine] in
+                        engine?.zoomFactor ?? 1.0
+                    }
+                )
             }
 
             if store.config.timemarkEnabled {
@@ -1209,8 +1229,8 @@ struct TimemarkCameraView: View {
                 .buttonStyle(.plain)
             }
         }
-        .opacity(engine.isRecording || isProcessingVideo ? 0.35 : 1.0)
-        .disabled(engine.isRecording || isProcessingVideo)
+        .opacity(engine.isRecording || engine.isSwitchingMode || isProcessingVideo ? 0.35 : 1.0)
+        .disabled(engine.isRecording || engine.isSwitchingMode || isProcessingVideo)
     }
 
     // MARK: Shutter Row
@@ -1287,7 +1307,7 @@ struct TimemarkCameraView: View {
                 }
             }
             .buttonStyle(.plain)
-            .disabled(!engine.isAuthorized || engine.isCapturing || isProcessingVideo)
+            .disabled(!engine.isAuthorized || engine.isCapturing || engine.isSwitchingMode || isProcessingVideo)
 
             Spacer()
 
