@@ -252,7 +252,7 @@ final class LocalStore: @unchecked Sendable {
             guard let items = try? self.fm.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil) else { return }
             for url in items {
                 let name = url.lastPathComponent
-                if name.hasPrefix("may_") || name.hasPrefix("MayShare-") || name == "MayVideoPlay" || name.hasSuffix(".jpg") || name.hasSuffix(".mov") || name.hasSuffix(".mp4") {
+                if name.hasPrefix("may_") || name.hasPrefix("MayShare-") || name == "MayVideoPlay" || name.hasSuffix(".jpg") || name.hasSuffix(".mov") || name.hasSuffix(".mp4") || name.hasSuffix(".pdf") {
                     try? self.fm.removeItem(at: url)
                 }
             }

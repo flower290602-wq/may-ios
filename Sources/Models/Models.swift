@@ -71,6 +71,14 @@ struct PhotoJob: Codable, Identifiable, Equatable, Sendable {
         type.lowercased().hasPrefix("video/")
     }
 
+    var isPDF: Bool {
+        type.lowercased() == "application/pdf" || name.lowercased().hasSuffix(".pdf")
+    }
+
+    var isImage: Bool {
+        !isVideo && !isPDF
+    }
+
     var driveFileURL: URL? {
         guard let file, !file.isEmpty,
               let encoded = file.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {

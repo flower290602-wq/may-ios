@@ -1065,13 +1065,13 @@ actor GoogleDriveService {
             return DriveGallerySnapshot(discoveredAlbums: discoveredAlbums, photos: [])
         }
 
-        // List all image & video files accessible to Mây and keep those belonging to discovered album folders.
+        // List all image, video & PDF files accessible to Mây and keep those belonging to discovered album folders.
         var photos: [SyncedDrivePhoto] = []
         var filePageToken: String? = nil
         repeat {
             var components = URLComponents(string: "\(apiBase)/files")!
             var items = [
-                URLQueryItem(name: "q", value: "trashed = false and (mimeType contains 'image/' or mimeType contains 'video/')"),
+                URLQueryItem(name: "q", value: "trashed = false and (mimeType contains 'image/' or mimeType contains 'video/' or mimeType = 'application/pdf')"),
                 URLQueryItem(name: "spaces", value: "drive"),
                 URLQueryItem(name: "pageSize", value: "200"),
                 URLQueryItem(name: "fields", value: "nextPageToken,files(id,name,parents,size,mimeType,createdTime,sha256Checksum,thumbnailLink,videoMediaMetadata(durationMillis),appProperties)")

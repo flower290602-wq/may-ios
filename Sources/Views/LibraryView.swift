@@ -14,6 +14,7 @@ struct LibraryView: View {
     @State private var isDeleting = false
     @State private var editingJob: PhotoJob? = nil
     @State private var singleDeleteJob: PhotoJob? = nil
+    @State private var pdfStudioSeed: PDFStudioSeed? = nil
 
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 1.5), count: 3)
 
@@ -48,22 +49,29 @@ struct LibraryView: View {
                                     .buttonStyle(.plain)
                                     .contextMenu {
                                         if !isSelecting {
-                                            Button {
-                                                editingJob = job
-                                            } label: {
-                                                Label("Chỉnh sửa & ghi chú", systemImage: "pencil.tip.crop.circle")
+                                            if job.isImage {
+                                                Button {
+                                                    editingJob = job
+                                                } label: {
+                                                    Label("Chỉnh sửa & ghi chú", systemImage: "pencil.tip.crop.circle")
+                                                }
+                                                Button {
+                                                    pdfStudioSeed = PDFStudioSeed(albumName: job.album, initialJobs: [job])
+                                                } label: {
+                                                    Label("Tạo PDF", systemImage: "doc.richtext")
+                                                }
                                             }
                                             Button {
                                                 isSelecting = true
                                                 selectedIds = [job.id]
                                             } label: {
-                                                Label("Chọn nhiều ảnh", systemImage: "checkmark.circle")
+                                                Label("Chọn nhiều", systemImage: "checkmark.circle")
                                             }
                                             Divider()
                                             Button(role: .destructive) {
                                                 singleDeleteJob = job
                                             } label: {
-                                                Label("Xóa ảnh", systemImage: "trash")
+                                                Label("Xóa", systemImage: "trash")
                                             }
                                         }
                                     }
@@ -78,7 +86,14 @@ struct LibraryView: View {
                 if isSelecting {
                     MultiSelectActionBar(
                         selectedCount: selectedJobs.count,
+                        selectedImageCount: selectedJobs.filter(\.isImage).count,
                         isDeleting: isDeleting,
+                        onCreatePDF: {
+                            let images = selectedJobs.filter(\.isImage)
+                            guard !images.isEmpty else { return }
+                            exitSelectMode()
+                            pdfStudioSeed = PDFStudioSeed(albumName: store.config.album, initialJobs: images)
+                        },
                         onDelete: { showBulkDeleteConfirm = true }
                     )
                     .padding(.bottom, 16)
@@ -165,6 +180,9 @@ struct LibraryView: View {
             }
             .fullScreenCover(item: $editingJob) { job in
                 PhotoEditorView(sourceJob: job)
+            }
+            .fullScreenCover(item: $pdfStudioSeed) { seed in
+                PDFStudioView(seed: seed)
             }
             .confirmationDialog(
                 "Xóa \(selectedJobs.count) ảnh đã chọn?",
@@ -275,6 +293,15 @@ struct LibraryView: View {
                 store.openCamera()
             } label: {
                 Label("Chụp ảnh / Quay video", systemImage: "camera")
+            }
+
+            Button {
+                pdfStudioSeed = PDFStudioSeed(
+                    albumName: store.config.album,
+                    autoLaunchScanner: DocumentCameraScannerView.isSupported
+                )
+            } label: {
+                Label("Quét tài liệu (PDF)", systemImage: "doc.viewfinder")
             }
 
             Divider()

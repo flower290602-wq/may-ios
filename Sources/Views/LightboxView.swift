@@ -1,5 +1,6 @@
 import AVFoundation
 import AVKit
+import PDFKit
 import SwiftUI
 import UIKit
 
@@ -299,16 +300,16 @@ struct LightboxView: View {
                 Spacer()
 
                 Button {
-                    if let job = currentJob, !job.isVideo {
+                    if let job = currentJob, job.isImage {
                         editingJob = job
                     }
                 } label: {
                     Image(systemName: "pencil.tip.crop.circle")
                         .font(.system(size: 19))
                         .frame(width: 44, height: 36)
-                        .opacity((currentJob?.isVideo ?? false) ? 0.28 : 1.0)
+                        .opacity((currentJob?.isImage ?? false) ? 1.0 : 0.28)
                 }
-                .disabled(currentJob == nil || (currentJob?.isVideo ?? false))
+                .disabled(currentJob == nil || !(currentJob?.isImage ?? false))
 
                 Spacer()
 
@@ -538,6 +539,14 @@ private struct LightboxPagerRepresentable: UIViewControllerRepresentable {
         func makePage(for job: PhotoJob) -> UIViewController {
             if job.isVideo {
                 return VideoPageViewController(job: job, store: store, onRequestReauth: onRequestReauth)
+            }
+            if job.isPDF {
+                return PDFPageViewController(
+                    job: job,
+                    store: store,
+                    onSingleTap: onSingleTapPhoto,
+                    onRequestReauth: onRequestReauth
+                )
             }
             return PhotoPageViewController(
                 job: job,
@@ -911,6 +920,121 @@ private final class VideoPageViewController: UIViewController, LightboxItemPage 
                 self.hasPreparedStream = false
             }
         }
+    }
+
+    @objc private func handleReauth() {
+        onRequestReauth(job)
+    }
+}
+
+// MARK: - Native PDFKit Continuous Document Viewer Page
+
+@MainActor
+private final class PDFPageViewController: UIViewController, LightboxItemPage {
+    let job: PhotoJob
+    var jobId: String { job.id }
+    private let store: MayStore
+    private let onSingleTap: () -> Void
+    private let onRequestReauth: (PhotoJob) -> Void
+
+    private let pdfView = PDFView()
+    private let spinner = UIActivityIndicatorView(style: .medium)
+    private let reauthButton = UIButton(type: .system)
+    private var loadTask: Task<Void, Never>?
+
+    init(
+        job: PhotoJob,
+        store: MayStore,
+        onSingleTap: @escaping () -> Void,
+        onRequestReauth: @escaping (PhotoJob) -> Void
+    ) {
+        self.job = job
+        self.store = store
+        self.onSingleTap = onSingleTap
+        self.onRequestReauth = onRequestReauth
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+
+        pdfView.autoScales = true
+        pdfView.displayMode = .singlePageContinuous
+        pdfView.displayDirection = .vertical
+        pdfView.displaysPageBreaks = true
+        pdfView.backgroundColor = .systemGroupedBackground
+        pdfView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(pdfView)
+
+        spinner.hidesWhenStopped = true
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(spinner)
+
+        var config = UIButton.Configuration.filled()
+        config.title = "Đăng nhập lại"
+        reauthButton.configuration = config
+        reauthButton.isHidden = true
+        reauthButton.translatesAutoresizingMaskIntoConstraints = false
+        reauthButton.addTarget(self, action: #selector(handleReauth), for: .touchUpInside)
+        view.addSubview(reauthButton)
+
+        NSLayoutConstraint.activate([
+            pdfView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            pdfView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            pdfView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 48),
+            pdfView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -60),
+
+            spinner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            spinner.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+
+            reauthButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            reauthButton.centerYAnchor.constraint(equalTo: view.centerYAnchor)
+        ])
+
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
+        tap.cancelsTouchesInView = false
+        pdfView.addGestureRecognizer(tap)
+
+        loadDocument()
+    }
+
+    private func loadDocument() {
+        spinner.startAnimating()
+        let currentJob = self.job
+        loadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let data = try await self.store.loadPDFData(for: currentJob)
+                guard !Task.isCancelled else { return }
+                let doc = await Task.detached(priority: .userInitiated) {
+                    PDFDocument(data: data)
+                }.value
+                guard !Task.isCancelled else { return }
+                self.pdfView.document = doc
+                self.pdfView.autoScales = true
+                self.spinner.stopAnimating()
+            } catch let err as MayError where err.code == .auth {
+                guard !Task.isCancelled else { return }
+                self.spinner.stopAnimating()
+                self.reauthButton.isHidden = false
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.spinner.stopAnimating()
+            }
+        }
+    }
+
+    deinit {
+        loadTask?.cancel()
+    }
+
+    @objc private func handleTap() {
+        onSingleTap()
     }
 
     @objc private func handleReauth() {

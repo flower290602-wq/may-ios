@@ -1514,7 +1514,7 @@ final class MayStore: ObservableObject {
             let idx = index + offset
             if idx >= 0 && idx < items.count {
                 let item = items[idx]
-                if !item.isVideo && displayImageCache.object(forKey: item.id as NSString) == nil {
+                if item.isImage && displayImageCache.object(forKey: item.id as NSString) == nil {
                     targets.append(item)
                 }
             }
@@ -1777,10 +1777,88 @@ final class MayStore: ObservableObject {
         if let data = try? await fetchOriginalData(for: job, cacheForViewing: true) {
             return store.writeTemporaryFileForSharing(data: data, name: job.name)
         }
-        if let disp = store.loadDisplayData(for: job.id) {
+        if !job.isPDF, let disp = store.loadDisplayData(for: job.id) {
             return store.writeTemporaryFileForSharing(data: disp, name: job.name)
         }
         return nil
+    }
+
+    /// Saves a generated PDF file into the active album and immediately queues it for Google Drive upload.
+    func enqueueGeneratedPDF(tempURL: URL, fileName: String, album: String? = nil) async throws -> PhotoJob {
+        let targetAlbum = album ?? config.album
+        let targetDrive = config.target
+        let rawName = fileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let withExt = rawName.lowercased().hasSuffix(".pdf") ? rawName : "\(rawName).pdf"
+        let sanitizedName = MediaService.sanitizeFilename(withExt, fallbackExt: "pdf")
+
+        let prepared: (String, Int64, Data?, UIImage?) = try await Task.detached(priority: .userInitiated) {
+            let (hash, size) = try MediaService.hashAndSize(of: tempURL)
+            let thumbData = MediaService.makePDFThumbnailData(from: tempURL)
+            let decodedThumb = thumbData.flatMap { MediaService.decodeForDisplay(data: $0, maxPixelSize: 380) }
+            return (hash, size, thumbData, decodedThumb)
+        }.value
+
+        let hash = prepared.0
+        let size = prepared.1
+        guard size > 0 else {
+            try? FileManager.default.removeItem(at: tempURL)
+            throw MayError(.file, "Không thể tạo tệp PDF.")
+        }
+
+        let jobId = "\(hash)@\(targetAlbum)@\(targetDrive)"
+        if let existing = jobs.first(where: { $0.id == jobId }) {
+            try? FileManager.default.removeItem(at: tempURL)
+            return existing
+        }
+
+        _ = try store.storePendingFile(from: tempURL, for: jobId)
+        if let thumbData = prepared.2 {
+            store.saveThumbnailData(thumbData, for: jobId)
+        }
+        if let thumbImg = prepared.3 {
+            thumbCache.setObject(thumbImg, forKey: jobId as NSString, cost: MediaService.imageByteCost(thumbImg))
+        }
+
+        let newJob = PhotoJob(
+            id: jobId,
+            name: sanitizedName,
+            type: "application/pdf",
+            hash: hash,
+            album: targetAlbum,
+            target: targetDrive,
+            route: nil,
+            created: Date().timeIntervalSince1970 * 1000,
+            size: size,
+            duration: nil,
+            file: nil,
+            folder: nil,
+            label: nil,
+            remoteId: nil,
+            remoteFolder: nil,
+            assetId: nil,
+            uploadURL: nil,
+            error: "",
+            issue: ""
+        )
+
+        jobs.insert(newJob, at: 0)
+        persistJobs()
+        pump()
+        notify("Đã lưu \(sanitizedName) vào \(targetAlbum).")
+        return newJob
+    }
+
+    /// Loads raw PDF bytes for native PDFKit viewing (0ms local if pending, cached RAM from Drive if uploaded).
+    func loadPDFData(for job: PhotoJob) async throws -> Data {
+        if !job.isUploaded {
+            let localURL = store.pendingFileURL(for: job.id)
+            if FileManager.default.fileExists(atPath: localURL.path) {
+                return try await Task.detached(priority: .userInitiated) {
+                    try Data(contentsOf: localURL)
+                }.value
+            }
+        }
+        return try await fetchOriginalData(for: job, cacheForViewing: true)
     }
 
     func loadThumbnail(for job: PhotoJob) async -> UIImage? {
@@ -1794,6 +1872,8 @@ final class MayStore: ObservableObject {
         let jobId = job.id
         let isUploaded = job.isUploaded
         let isVideo = job.isVideo
+        let isPDF = job.isPDF
+        let jobSize = job.size
         let storeRef = self.store
         let clientID = effectiveClientID
 
@@ -1813,9 +1893,14 @@ final class MayStore: ObservableObject {
             if !isUploaded {
                 let pendingURL = storeRef.pendingFileURL(for: jobId)
                 let generated: (Data?, UIImage?) = await Task.detached(priority: .utility) {
-                    let thumbData: Data? = isVideo
-                        ? MediaService.makeVideoThumbnailAndDuration(from: pendingURL).thumbData
-                        : MediaService.makeThumbnailData(from: pendingURL)
+                    let thumbData: Data?
+                    if isVideo {
+                        thumbData = MediaService.makeVideoThumbnailAndDuration(from: pendingURL).thumbData
+                    } else if isPDF {
+                        thumbData = MediaService.makePDFThumbnailData(from: pendingURL)
+                    } else {
+                        thumbData = MediaService.makeThumbnailData(from: pendingURL)
+                    }
                     guard let thumbData else { return (nil, nil) }
                     return (thumbData, MediaService.decodeForDisplay(data: thumbData))
                 }.value
@@ -1836,15 +1921,17 @@ final class MayStore: ObservableObject {
                 return img
             }
 
-            // Never download a huge original video just to render a grid thumbnail.
-            if isVideo { return nil }
+            // Never download a huge original video (or oversized PDF) just to render a grid thumbnail.
+            if isVideo || (isPDF && jobSize > 25 * 1024 * 1024) { return nil }
 
-            // 3. Fallback for photos whose Drive thumbnail isn't ready yet.
+            // 3. Fallback for photos / compact PDFs whose Drive thumbnail isn't ready yet.
             guard let data = try? await self.fetchOriginalData(for: job, cacheForViewing: false) else {
                 return nil
             }
             let generated: (Data?, UIImage?) = await Task.detached(priority: .utility) {
-                let thumb = MediaService.makeThumbnailData(from: data)
+                let thumb = isPDF
+                    ? MediaService.makePDFThumbnailData(from: data)
+                    : MediaService.makeThumbnailData(from: data)
                 let img = thumb.flatMap { MediaService.decodeForDisplay(data: $0) }
                 return (thumb, img)
             }.value

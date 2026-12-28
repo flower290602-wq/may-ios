@@ -2,6 +2,7 @@ import AVFoundation
 import CryptoKit
 import Foundation
 import ImageIO
+import PDFKit
 import UIKit
 import UniformTypeIdentifiers
 
@@ -16,7 +17,8 @@ enum MediaService {
         "image/jpeg", "image/png", "image/webp", "image/gif",
         "image/heif", "image/heic", "image/avif", "image/tiff",
         "image/bmp", "image/x-adobe-dng",
-        "video/mp4", "video/quicktime", "video/x-m4v", "video/webm"
+        "video/mp4", "video/quicktime", "video/x-m4v", "video/webm",
+        "application/pdf"
     ]
 
     private static let extToMime: [String: String] = [
@@ -35,11 +37,16 @@ enum MediaService {
         "mp4": "video/mp4",
         "mov": "video/quicktime",
         "m4v": "video/x-m4v",
-        "webm": "video/webm"
+        "webm": "video/webm",
+        "pdf": "application/pdf"
     ]
 
     static func isVideoMime(_ mime: String) -> Bool {
         mime.lowercased().hasPrefix("video/")
+    }
+
+    static func isPDFMime(_ mime: String) -> Bool {
+        mime.lowercased() == "application/pdf"
     }
 
     static func formatDuration(_ seconds: Double?) -> String {
@@ -113,6 +120,7 @@ enum MediaService {
         case "video/quicktime": return "mov"
         case "video/x-m4v": return "m4v"
         case "video/webm": return "webm"
+        case "application/pdf": return "pdf"
         default: return "jpg"
         }
     }
@@ -215,6 +223,39 @@ enum MediaService {
         }
         let uiImage = UIImage(cgImage: cgImage)
         return uiImage.jpegData(compressionQuality: quality)
+    }
+
+    /// Renders a crisp page-1 JPEG thumbnail from a local PDF file using PDFKit.
+    static func makePDFThumbnailData(from fileURL: URL, maxPixelSize: CGFloat = 420) -> Data? {
+        guard let doc = PDFDocument(url: fileURL) else { return nil }
+        return makePDFThumbnailData(from: doc, maxPixelSize: maxPixelSize)
+    }
+
+    static func makePDFThumbnailData(from data: Data, maxPixelSize: CGFloat = 420) -> Data? {
+        guard let doc = PDFDocument(data: data) else { return nil }
+        return makePDFThumbnailData(from: doc, maxPixelSize: maxPixelSize)
+    }
+
+    private static func makePDFThumbnailData(from doc: PDFDocument, maxPixelSize: CGFloat) -> Data? {
+        guard let page = doc.page(at: 0) else { return nil }
+        let bounds = page.bounds(for: .mediaBox)
+        guard bounds.width > 1, bounds.height > 1 else { return nil }
+        let scale = min(maxPixelSize / bounds.width, maxPixelSize / bounds.height)
+        let size = CGSize(width: max(80, floor(bounds.width * scale)), height: max(80, floor(bounds.height * scale)))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        let img = renderer.image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(origin: .zero, size: size))
+            let cg = ctx.cgContext
+            cg.translateBy(x: 0, y: size.height)
+            cg.scaleBy(x: size.width / bounds.width, y: -(size.height / bounds.height))
+            cg.translateBy(x: -bounds.origin.x, y: -bounds.origin.y)
+            page.draw(with: .mediaBox, to: cg)
+        }
+        return img.jpegData(compressionQuality: 0.80)
     }
 
     /// Extracts a lightweight JPEG thumbnail and duration from a local video file.

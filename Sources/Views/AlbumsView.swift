@@ -94,6 +94,7 @@ struct AlbumDetailView: View {
     @State private var isDeleting = false
     @State private var editingJob: PhotoJob? = nil
     @State private var singleDeleteJob: PhotoJob? = nil
+    @State private var pdfStudioSeed: PDFStudioSeed? = nil
 
     private let gridColumns = Array(repeating: GridItem(.flexible(), spacing: 1.5), count: 3)
 
@@ -157,22 +158,29 @@ struct AlbumDetailView: View {
                                 .buttonStyle(.plain)
                                 .contextMenu {
                                     if !isSelecting {
-                                        Button {
-                                            editingJob = job
-                                        } label: {
-                                            Label("Chỉnh sửa & ghi chú", systemImage: "pencil.tip.crop.circle")
+                                        if job.isImage {
+                                            Button {
+                                                editingJob = job
+                                            } label: {
+                                                Label("Chỉnh sửa & ghi chú", systemImage: "pencil.tip.crop.circle")
+                                            }
+                                            Button {
+                                                pdfStudioSeed = PDFStudioSeed(albumName: albumName, initialJobs: [job])
+                                            } label: {
+                                                Label("Tạo PDF", systemImage: "doc.richtext")
+                                            }
                                         }
                                         Button {
                                             isSelecting = true
                                             selectedIds = [job.id]
                                         } label: {
-                                            Label("Chọn nhiều ảnh", systemImage: "checkmark.circle")
+                                            Label("Chọn nhiều", systemImage: "checkmark.circle")
                                         }
                                         Divider()
                                         Button(role: .destructive) {
                                             singleDeleteJob = job
                                         } label: {
-                                            Label("Xóa ảnh", systemImage: "trash")
+                                            Label("Xóa", systemImage: "trash")
                                         }
                                     }
                                 }
@@ -187,7 +195,14 @@ struct AlbumDetailView: View {
             if isSelecting {
                 MultiSelectActionBar(
                     selectedCount: selectedJobs.count,
+                    selectedImageCount: selectedJobs.filter(\.isImage).count,
                     isDeleting: isDeleting,
+                    onCreatePDF: {
+                        let images = selectedJobs.filter(\.isImage)
+                        guard !images.isEmpty else { return }
+                        exitSelectMode()
+                        pdfStudioSeed = PDFStudioSeed(albumName: albumName, initialJobs: images)
+                    },
                     onDelete: { showBulkDeleteConfirm = true }
                 )
                 .padding(.bottom, 16)
@@ -273,6 +288,14 @@ struct AlbumDetailView: View {
                         } label: {
                             Label("Chụp ảnh / Quay video", systemImage: "camera")
                         }
+                        Button {
+                            pdfStudioSeed = PDFStudioSeed(
+                                albumName: albumName,
+                                autoLaunchScanner: DocumentCameraScannerView.isSupported
+                            )
+                        } label: {
+                            Label("Quét tài liệu (PDF)", systemImage: "doc.viewfinder")
+                        }
                         Divider()
                         Button {
                             store.setTimemarkEnabled(!store.config.timemarkEnabled)
@@ -310,6 +333,9 @@ struct AlbumDetailView: View {
         }
         .fullScreenCover(item: $editingJob) { job in
             PhotoEditorView(sourceJob: job)
+        }
+        .fullScreenCover(item: $pdfStudioSeed) { seed in
+            PDFStudioView(seed: seed)
         }
         .confirmationDialog(
             "Xóa \(selectedJobs.count) ảnh đã chọn?",

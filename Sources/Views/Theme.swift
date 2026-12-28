@@ -38,6 +38,10 @@ struct PhotoThumbnailView: View {
                     Image(systemName: "video.fill")
                         .font(.system(size: 20))
                         .foregroundColor(.secondary)
+                } else if job.isPDF {
+                    Image(systemName: "doc.richtext.fill")
+                        .font(.system(size: 22))
+                        .foregroundColor(MayTheme.danger.opacity(0.85))
                 }
             }
             .overlay(alignment: .bottomLeading) {
@@ -56,6 +60,14 @@ struct PhotoThumbnailView: View {
                     .padding(.vertical, 2)
                     .background(Color.black.opacity(0.55), in: Capsule())
                     .padding(5)
+                } else if job.isPDF && showStatusMark {
+                    Text("PDF")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 2)
+                        .background(MayTheme.danger.opacity(0.88), in: Capsule())
+                        .padding(5)
                 }
             }
             .overlay(alignment: .bottomTrailing) {
@@ -115,16 +127,34 @@ struct SelectionCheckOverlay: View {
 
 struct MultiSelectActionBar: View {
     let selectedCount: Int
+    var selectedImageCount: Int = 0
     let isDeleting: Bool
+    var onCreatePDF: (() -> Void)? = nil
     let onDelete: () -> Void
 
     var body: some View {
-        HStack(spacing: 14) {
-            Text(selectedCount == 0 ? "Chọn ảnh để xóa" : "Đã chọn \(selectedCount) ảnh")
+        HStack(spacing: 10) {
+            Text(selectedCount == 0 ? "Chọn mục" : "Đã chọn \(selectedCount)")
                 .font(.subheadline.weight(.medium))
                 .foregroundColor(.primary)
+                .lineLimit(1)
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 6)
+
+            if let onCreatePDF {
+                Button {
+                    onCreatePDF()
+                } label: {
+                    Label("PDF", systemImage: "doc.richtext")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(selectedImageCount > 0 ? MayTheme.accent : Color(.tertiaryLabel), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(selectedImageCount == 0 || isDeleting)
+            }
 
             Button(role: .destructive) {
                 onDelete()
@@ -137,7 +167,7 @@ struct MultiSelectActionBar: View {
                     Label("Xóa", systemImage: "trash")
                         .font(.subheadline.weight(.semibold))
                         .foregroundColor(.white)
-                        .padding(.horizontal, 14)
+                        .padding(.horizontal, 13)
                         .padding(.vertical, 7)
                         .background(selectedCount > 0 ? MayTheme.danger : Color(.tertiaryLabel), in: Capsule())
                 }
@@ -145,11 +175,11 @@ struct MultiSelectActionBar: View {
             .buttonStyle(.plain)
             .disabled(selectedCount == 0 || isDeleting)
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 15)
         .padding(.vertical, 10)
         .background(.regularMaterial, in: Capsule())
         .shadow(color: Color.black.opacity(0.14), radius: 10, y: 3)
-        .padding(.horizontal, 18)
+        .padding(.horizontal, 16)
     }
 }
 
