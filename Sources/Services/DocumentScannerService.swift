@@ -161,9 +161,16 @@ struct DocumentQuad: Equatable, Sendable {
 }
 
 enum DocumentScannerService {
+    // CRITICAL: Explicitly force standard gamma-encoded sRGB working & output color space!
+    // Apple's default CIContext working space is Extended Linear sRGB (gamma 2.2), which makes
+    // CIColorClamp(0.22) clamp at RGB 128 mid-grey and makes CIDivideBlendMode square color casts!
+    private static let sRGBSpace: CGColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
     private static let ciContext = CIContext(options: [
         .useSoftwareRenderer: false,
-        .cacheIntermediates: false
+        .cacheIntermediates: false,
+        .workingColorSpace: sRGBSpace,
+        .outputColorSpace: sRGBSpace
     ])
 
     /// Draws an image cleanly upright (.up) and caps long edge to avoid memory spikes on 12MP–48MP photos.
@@ -396,14 +403,17 @@ enum DocumentScannerService {
         }
     }
 
-    /// Proportional tight-radius CamScanner illumination division on Metal GPU:
-    /// Scales kernel radius to ~0.8%–1.0% of the page's long edge (~16–20px at 2000px) so sharp shadows
-    /// (like hand/phone shadows over logos) are tracked right up to the border without yellow/brown halos!
-    private static func erasePaperBackground(_ ci: CIImage, radiusRatio: CGFloat = 0.0095) -> CIImage {
+    /// CamScanner-grade sRGB Morphological Closing (Max -> Min) + Chroma Protection + Illumination Division:
+    /// 1) Runs inside true sRGB CIContext (zero gamma-2.2 shadow clamping or color-cast squaring!).
+    /// 2) Morphological Closing (CIMorphologyMaximum then CIMorphologyMinimum) erases all ink strokes
+    ///    while pulling sharp shadow edges RIGHT BACK to their true pixel boundary (ZERO shadow halo band!).
+    /// 3) Chroma protection mask shields wide saturated objects (fingers, ID photos) from bleaching white.
+    /// 4) CIDivideBlendMode (`Original / Background`) turns shadowed/yellow paper into pure #FFFFFF.
+    private static func erasePaperBackground(_ ci: CIImage, radiusRatio: CGFloat = 0.011) -> CIImage {
         let extent = ci.extent
         guard extent.width > 16, extent.height > 16 else { return ci }
 
-        let scale: CGFloat = 0.33
+        let scale: CGFloat = 0.35
         let smallExtent = CGRect(
             x: 0,
             y: 0,
@@ -412,53 +422,115 @@ enum DocumentScannerService {
         )
 
         let smallLongEdge = max(smallExtent.width, smallExtent.height)
-        let morphRadius = max(3.0, min(9.0, smallLongEdge * radiusRatio))
-        let blurRadius = max(2.0, morphRadius * 0.65)
+        let morphRadius = max(3.5, min(10.0, smallLongEdge * radiusRatio))
 
         var bg = ci
             .transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
             .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             .cropped(to: smallExtent)
 
-        if let morph = CIFilter(name: "CIMorphologyMaximum") {
-            morph.setValue(bg.clampedToExtent(), forKey: kCIInputImageKey)
-            morph.setValue(morphRadius, forKey: kCIInputRadiusKey)
-            if let out = morph.outputImage {
+        // Step A: Morphological Closing (Max -> Min) erases text while preserving exact sharp shadow edges.
+        if let morphMax = CIFilter(name: "CIMorphologyMaximum") {
+            morphMax.setValue(bg.clampedToExtent(), forKey: kCIInputImageKey)
+            morphMax.setValue(morphRadius, forKey: kCIInputRadiusKey)
+            if let out = morphMax.outputImage {
                 bg = out.cropped(to: smallExtent)
             }
         }
-
+        if let morphMin = CIFilter(name: "CIMorphologyMinimum") {
+            morphMin.setValue(bg.clampedToExtent(), forKey: kCIInputImageKey)
+            morphMin.setValue(morphRadius, forKey: kCIInputRadiusKey)
+            if let out = morphMin.outputImage {
+                bg = out.cropped(to: smallExtent)
+            }
+        }
         if let blur = CIFilter(name: "CIGaussianBlur") {
             blur.setValue(bg.clampedToExtent(), forKey: kCIInputImageKey)
-            blur.setValue(blurRadius, forKey: kCIInputRadiusKey)
+            blur.setValue(1.5, forKey: kCIInputRadiusKey)
             if let out = blur.outputImage {
                 bg = out.cropped(to: smallExtent)
             }
         }
 
+        // Step B: Protect wide saturated regions (fingers, photos) from being bleached white by local division.
+        var bgSafe = bg
+        if let desat = CIFilter(name: "CIColorControls"),
+           let diff = CIFilter(name: "CIDifferenceBlendMode"),
+           let mat = CIFilter(name: "CIColorMatrix"),
+           let blendMask = CIFilter(name: "CIBlendWithMask") {
+            desat.setValue(bg, forKey: kCIInputImageKey)
+            desat.setValue(0.0, forKey: kCIInputSaturationKey)
+            if let bgGray = desat.outputImage {
+                diff.setValue(bg, forKey: kCIInputImageKey)
+                diff.setValue(bgGray, forKey: kCIInputBackgroundImageKey)
+                if let absDiff = diff.outputImage {
+                    let slope: CGFloat = 5.55
+                    let bias: CGFloat = -0.78
+                    let sumVec = CIVector(x: slope, y: slope, z: slope, w: 0)
+                    mat.setValue(absDiff, forKey: kCIInputImageKey)
+                    mat.setValue(sumVec, forKey: "inputRVector")
+                    mat.setValue(sumVec, forKey: "inputGVector")
+                    mat.setValue(sumVec, forKey: "inputBVector")
+                    mat.setValue(CIVector(x: 0, y: 0, z: 0, w: 1), forKey: "inputAVector")
+                    mat.setValue(CIVector(x: bias, y: bias, z: bias, w: 0), forKey: "inputBiasVector")
+                    if var satMask = mat.outputImage {
+                        if let clampMask = CIFilter(name: "CIColorClamp") {
+                            clampMask.setValue(satMask, forKey: kCIInputImageKey)
+                            clampMask.setValue(CIVector(x: 0, y: 0, z: 0, w: 1), forKey: "inputMinComponents")
+                            clampMask.setValue(CIVector(x: 1, y: 1, z: 1, w: 1), forKey: "inputMaxComponents")
+                            if let cm = clampMask.outputImage { satMask = cm }
+                        }
+                        if let maskBlur = CIFilter(name: "CIGaussianBlur") {
+                            maskBlur.setValue(satMask.clampedToExtent(), forKey: kCIInputImageKey)
+                            maskBlur.setValue(2.0, forKey: kCIInputRadiusKey)
+                            if let mb = maskBlur.outputImage { satMask = mb.cropped(to: smallExtent) }
+                        }
+                        let neutralRef = CIImage(color: CIColor(red: 0.94, green: 0.94, blue: 0.94, alpha: 1.0))
+                            .cropped(to: smallExtent)
+                        blendMask.setValue(bg, forKey: kCIInputBackgroundImageKey)
+                        blendMask.setValue(neutralRef, forKey: kCIInputImageKey)
+                        blendMask.setValue(satMask.cropped(to: smallExtent), forKey: kCIInputMaskImageKey)
+                        if let protectedBg = blendMask.outputImage {
+                            bgSafe = protectedBg.cropped(to: smallExtent)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step C: Upscale back to full page extent & clamp floor in true sRGB (0.18 = RGB 46).
         let invScaleX = extent.width / max(1, smallExtent.width)
         let invScaleY = extent.height / max(1, smallExtent.height)
-        bg = bg
+        bgSafe = bgSafe
             .clampedToExtent()
             .transformed(by: CGAffineTransform(scaleX: invScaleX, y: invScaleY))
             .transformed(by: CGAffineTransform(translationX: extent.origin.x, y: extent.origin.y))
             .cropped(to: extent)
 
-        // Floor dark regions so solid logos & skin tones never clip or hollow out.
         if let clamp = CIFilter(name: "CIColorClamp") {
-            clamp.setValue(bg, forKey: kCIInputImageKey)
-            clamp.setValue(CIVector(x: 0.22, y: 0.22, z: 0.22, w: 1.0), forKey: "inputMinComponents")
+            clamp.setValue(bgSafe, forKey: kCIInputImageKey)
+            clamp.setValue(CIVector(x: 0.18, y: 0.18, z: 0.18, w: 1.0), forKey: "inputMinComponents")
             clamp.setValue(CIVector(x: 1.0, y: 1.0, z: 1.0, w: 1.0), forKey: "inputMaxComponents")
             if let out = clamp.outputImage {
-                bg = out.cropped(to: extent)
+                bgSafe = out.cropped(to: extent)
             }
         }
 
-        // CIDivideBlendMode = inputBackgroundImage / inputImage = Original / PaperBackground.
+        // Step D: Flat-field division (Original / PaperBackground) clamped cleanly to [0...1] sRGB.
         guard let divide = CIFilter(name: "CIDivideBlendMode") else { return ci }
         divide.setValue(ci, forKey: kCIInputBackgroundImageKey)
-        divide.setValue(bg, forKey: kCIInputImageKey)
-        return (divide.outputImage ?? ci).cropped(to: extent)
+        divide.setValue(bgSafe, forKey: kCIInputImageKey)
+        var divided = (divide.outputImage ?? ci).cropped(to: extent)
+
+        if let postClamp = CIFilter(name: "CIColorClamp") {
+            postClamp.setValue(divided, forKey: kCIInputImageKey)
+            postClamp.setValue(CIVector(x: 0, y: 0, z: 0, w: 1), forKey: "inputMinComponents")
+            postClamp.setValue(CIVector(x: 1, y: 1, z: 1, w: 1), forKey: "inputMaxComponents")
+            if let out = postClamp.outputImage {
+                divided = out.cropped(to: extent)
+            }
+        }
+        return divided
     }
 
     private static func applyToneCurve(
@@ -507,21 +579,20 @@ enum DocumentScannerService {
                 break
 
             case .magicColor:
-                // CamScanner "Tăng cường": tight shadow/background neutralization + crisp unbroken text/dots + natural color.
-                ci = erasePaperBackground(ci, radiusRatio: 0.0095)
+                // CamScanner "Tăng cường": sRGB Closing shadow removal + crisp unbroken text/dots + natural color.
+                ci = erasePaperBackground(ci, radiusRatio: 0.0110)
                 ci = applyToneCurve(
                     ci,
                     p0: CGPoint(x: 0.00, y: 0.00),
-                    p1: CGPoint(x: 0.25, y: 0.14),
-                    p2: CGPoint(x: 0.55, y: 0.54),
-                    p3: CGPoint(x: 0.86, y: 0.995),
+                    p1: CGPoint(x: 0.25, y: 0.12),
+                    p2: CGPoint(x: 0.58, y: 0.55),
+                    p3: CGPoint(x: 0.88, y: 0.995),
                     p4: CGPoint(x: 1.00, y: 1.00)
                 )
-                // Keep saturation natural (1.04) so skin/fingers stay natural while blue ink & red stamps pop cleanly!
                 if let controls = CIFilter(name: "CIColorControls") {
                     controls.setValue(ci, forKey: kCIInputImageKey)
-                    controls.setValue(1.04, forKey: kCIInputSaturationKey)
-                    controls.setValue(1.04, forKey: kCIInputContrastKey)
+                    controls.setValue(1.03, forKey: kCIInputSaturationKey)
+                    controls.setValue(1.03, forKey: kCIInputContrastKey)
                     if let out = controls.outputImage { ci = out }
                 }
                 if let sharp = CIFilter(name: "CIUnsharpMask") {
@@ -532,20 +603,20 @@ enum DocumentScannerService {
                 }
 
             case .noShadow:
-                // CamScanner "Không bóng": ultra-tight 0.7% radius nukes even harsh phone/hand shadows & paper folds!
-                ci = erasePaperBackground(ci, radiusRatio: 0.0070)
+                // CamScanner "Không bóng": tighter 0.85% Closing nukes even harsh phone/hand shadows & paper folds!
+                ci = erasePaperBackground(ci, radiusRatio: 0.0085)
                 ci = applyToneCurve(
                     ci,
                     p0: CGPoint(x: 0.00, y: 0.00),
-                    p1: CGPoint(x: 0.28, y: 0.12),
+                    p1: CGPoint(x: 0.28, y: 0.11),
                     p2: CGPoint(x: 0.56, y: 0.54),
-                    p3: CGPoint(x: 0.82, y: 1.00),
+                    p3: CGPoint(x: 0.84, y: 1.00),
                     p4: CGPoint(x: 1.00, y: 1.00)
                 )
                 if let controls = CIFilter(name: "CIColorControls") {
                     controls.setValue(ci, forKey: kCIInputImageKey)
                     controls.setValue(1.02, forKey: kCIInputSaturationKey)
-                    controls.setValue(1.06, forKey: kCIInputContrastKey)
+                    controls.setValue(1.05, forKey: kCIInputContrastKey)
                     if let out = controls.outputImage { ci = out }
                 }
                 if let sharp = CIFilter(name: "CIUnsharpMask") {

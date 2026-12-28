@@ -88,6 +88,9 @@ jobs:
             echo "No GOOGLE_IOS_CLIENT_ID provided at build time — user can configure it inside the app."
           fi
 
+      - name: Verify DocumentScanner CoreImage sRGB Pipeline on Apple Silicon
+        run: swift scripts/verify_scanner_coreimage.swift
+
       - name: Generate Xcode project
         run: xcodegen generate
 
