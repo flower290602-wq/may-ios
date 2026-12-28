@@ -6,17 +6,19 @@ import Vision
 
 enum ScanFilterMode: String, CaseIterable, Identifiable, Sendable {
     case magicColor
+    case noShadow
+    case lighten
     case blackAndWhite
-    case grayscale
     case original
 
     var id: String { rawValue }
 
     var label: String {
         switch self {
-        case .magicColor: return "Xóa nền"
+        case .magicColor: return "Tăng cường"
+        case .noShadow: return "Không bóng"
+        case .lighten: return "Làm sáng"
         case .blackAndWhite: return "Đen trắng"
-        case .grayscale: return "Xám"
         case .original: return "Gốc"
         }
     }
@@ -359,10 +361,34 @@ enum DocumentScannerService {
             warp.setValue(CIVector(cgPoint: bl), forKey: "inputBottomLeft")
             warp.setValue(CIVector(cgPoint: br), forKey: "inputBottomRight")
 
-            guard let output = warp.outputImage,
+            guard var output = warp.outputImage,
                   output.extent.width > 60,
-                  output.extent.height > 60,
-                  let outCG = ciContext.createCGImage(output, from: output.extent) else {
+                  output.extent.height > 60 else {
+                return upright
+            }
+
+            // Preserve true physical document aspect ratio using max opposing edge lengths
+            // (prevents CIPerspectiveCorrection from vertically squishing tilted A4 sheets!).
+            let topW = hypot(tr.x - tl.x, tr.y - tl.y)
+            let botW = hypot(br.x - bl.x, br.y - bl.y)
+            let leftH = hypot(bl.x - tl.x, bl.y - tl.y)
+            let rightH = hypot(br.x - tr.x, br.y - tr.y)
+            let targetW = max(topW, botW)
+            let targetH = max(leftH, rightH)
+
+            if targetW > 60, targetH > 60 {
+                let targetAspect = targetW / targetH
+                let currentAspect = output.extent.width / output.extent.height
+                if abs(targetAspect - currentAspect) / max(0.01, targetAspect) > 0.03 {
+                    let scaleX = targetW / output.extent.width
+                    let scaleY = targetH / output.extent.height
+                    output = output
+                        .transformed(by: CGAffineTransform(translationX: -output.extent.origin.x, y: -output.extent.origin.y))
+                        .transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+                }
+            }
+
+            guard let outCG = ciContext.createCGImage(output, from: output.extent) else {
                 return upright
             }
 
@@ -370,15 +396,14 @@ enum DocumentScannerService {
         }
     }
 
-    /// True CamScanner flat-field illumination division on Metal GPU:
-    /// Estimates local paper color + lamp tint + shadow map via wide morphological dilation + Gaussian blur,
-    /// then divides `Original / Background` (`CIDivideBlendMode`) so shadows & yellow paper turn pure #FFFFFF
-    /// while ink, handwriting, blueprints, and red stamps stay crisp and vivid.
-    private static func erasePaperBackground(_ ci: CIImage) -> CIImage {
+    /// Proportional tight-radius CamScanner illumination division on Metal GPU:
+    /// Scales kernel radius to ~0.8%–1.0% of the page's long edge (~16–20px at 2000px) so sharp shadows
+    /// (like hand/phone shadows over logos) are tracked right up to the border without yellow/brown halos!
+    private static func erasePaperBackground(_ ci: CIImage, radiusRatio: CGFloat = 0.0095) -> CIImage {
         let extent = ci.extent
         guard extent.width > 16, extent.height > 16 else { return ci }
 
-        let scale: CGFloat = 0.20
+        let scale: CGFloat = 0.33
         let smallExtent = CGRect(
             x: 0,
             y: 0,
@@ -386,24 +411,26 @@ enum DocumentScannerService {
             height: max(8, floor(extent.height * scale))
         )
 
+        let smallLongEdge = max(smallExtent.width, smallExtent.height)
+        let morphRadius = max(3.0, min(9.0, smallLongEdge * radiusRatio))
+        let blurRadius = max(2.0, morphRadius * 0.65)
+
         var bg = ci
             .transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
             .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             .cropped(to: smallExtent)
 
-        // Wide morphological maximum (~40px full-res radius) erases text/strokes leaving only local paper & shadow field.
         if let morph = CIFilter(name: "CIMorphologyMaximum") {
             morph.setValue(bg.clampedToExtent(), forKey: kCIInputImageKey)
-            morph.setValue(8.0, forKey: kCIInputRadiusKey)
+            morph.setValue(morphRadius, forKey: kCIInputRadiusKey)
             if let out = morph.outputImage {
                 bg = out.cropped(to: smallExtent)
             }
         }
 
-        // Smooth shadow boundaries so illumination normalization has zero halos.
         if let blur = CIFilter(name: "CIGaussianBlur") {
             blur.setValue(bg.clampedToExtent(), forKey: kCIInputImageKey)
-            blur.setValue(6.0, forKey: kCIInputRadiusKey)
+            blur.setValue(blurRadius, forKey: kCIInputRadiusKey)
             if let out = blur.outputImage {
                 bg = out.cropped(to: smallExtent)
             }
@@ -417,10 +444,10 @@ enum DocumentScannerService {
             .transformed(by: CGAffineTransform(translationX: extent.origin.x, y: extent.origin.y))
             .cropped(to: extent)
 
-        // Clamp dark floor so solid black logos/headers inside documents never turn hollow white.
+        // Floor dark regions so solid logos & skin tones never clip or hollow out.
         if let clamp = CIFilter(name: "CIColorClamp") {
             clamp.setValue(bg, forKey: kCIInputImageKey)
-            clamp.setValue(CIVector(x: 0.26, y: 0.26, z: 0.26, w: 1.0), forKey: "inputMinComponents")
+            clamp.setValue(CIVector(x: 0.22, y: 0.22, z: 0.22, w: 1.0), forKey: "inputMinComponents")
             clamp.setValue(CIVector(x: 1.0, y: 1.0, z: 1.0, w: 1.0), forKey: "inputMaxComponents")
             if let out = clamp.outputImage {
                 bg = out.cropped(to: extent)
@@ -452,7 +479,7 @@ enum DocumentScannerService {
         return curve.outputImage ?? ci
     }
 
-    /// Applies 90-degree rotation + GPU-accelerated CamScanner background erasure & ink enhancement.
+    /// Applies 90-degree rotation + GPU-accelerated CamScanner presets (Tăng cường / Không bóng / Làm sáng / Đen trắng).
     static func processPage(
         _ source: UIImage,
         filter: ScanFilterMode,
@@ -480,56 +507,85 @@ enum DocumentScannerService {
                 break
 
             case .magicColor:
-                // 1. Erase shadows, yellow lamp cast & uneven paper background -> pure #FFFFFF!
-                ci = erasePaperBackground(ci)
-                // 2. Push ink deep & snap faint paper grain (> 0.83) to pure white while preserving red stamps & blue pens.
+                // CamScanner "Tăng cường": tight shadow/background neutralization + crisp unbroken text/dots + natural color.
+                ci = erasePaperBackground(ci, radiusRatio: 0.0095)
+                ci = applyToneCurve(
+                    ci,
+                    p0: CGPoint(x: 0.00, y: 0.00),
+                    p1: CGPoint(x: 0.25, y: 0.14),
+                    p2: CGPoint(x: 0.55, y: 0.54),
+                    p3: CGPoint(x: 0.86, y: 0.995),
+                    p4: CGPoint(x: 1.00, y: 1.00)
+                )
+                // Keep saturation natural (1.04) so skin/fingers stay natural while blue ink & red stamps pop cleanly!
+                if let controls = CIFilter(name: "CIColorControls") {
+                    controls.setValue(ci, forKey: kCIInputImageKey)
+                    controls.setValue(1.04, forKey: kCIInputSaturationKey)
+                    controls.setValue(1.04, forKey: kCIInputContrastKey)
+                    if let out = controls.outputImage { ci = out }
+                }
+                if let sharp = CIFilter(name: "CIUnsharpMask") {
+                    sharp.setValue(ci, forKey: kCIInputImageKey)
+                    sharp.setValue(1.2, forKey: kCIInputRadiusKey)
+                    sharp.setValue(0.68, forKey: kCIInputIntensityKey)
+                    if let out = sharp.outputImage { ci = out }
+                }
+
+            case .noShadow:
+                // CamScanner "Không bóng": ultra-tight 0.7% radius nukes even harsh phone/hand shadows & paper folds!
+                ci = erasePaperBackground(ci, radiusRatio: 0.0070)
                 ci = applyToneCurve(
                     ci,
                     p0: CGPoint(x: 0.00, y: 0.00),
                     p1: CGPoint(x: 0.28, y: 0.12),
-                    p2: CGPoint(x: 0.58, y: 0.56),
-                    p3: CGPoint(x: 0.83, y: 1.00),
+                    p2: CGPoint(x: 0.56, y: 0.54),
+                    p3: CGPoint(x: 0.82, y: 1.00),
                     p4: CGPoint(x: 1.00, y: 1.00)
                 )
                 if let controls = CIFilter(name: "CIColorControls") {
                     controls.setValue(ci, forKey: kCIInputImageKey)
-                    controls.setValue(1.26, forKey: kCIInputSaturationKey)
+                    controls.setValue(1.02, forKey: kCIInputSaturationKey)
                     controls.setValue(1.06, forKey: kCIInputContrastKey)
                     if let out = controls.outputImage { ci = out }
                 }
                 if let sharp = CIFilter(name: "CIUnsharpMask") {
                     sharp.setValue(ci, forKey: kCIInputImageKey)
-                    sharp.setValue(1.6, forKey: kCIInputRadiusKey)
-                    sharp.setValue(0.60, forKey: kCIInputIntensityKey)
-                    if let out = sharp.outputImage { ci = out }
-                }
-
-            case .blackAndWhite:
-                // 1. Erase shadows first so dark shadows NEVER become black smudges!
-                ci = erasePaperBackground(ci)
-                if let desat = CIFilter(name: "CIColorControls") {
-                    desat.setValue(ci, forKey: kCIInputImageKey)
-                    desat.setValue(0.0, forKey: kCIInputSaturationKey)
-                    if let out = desat.outputImage { ci = out }
-                }
-                // 2. Razor-sharp B&W photocopy curve: pure #FFFFFF paper, deep crisp #000000 ink!
-                ci = applyToneCurve(
-                    ci,
-                    p0: CGPoint(x: 0.00, y: 0.00),
-                    p1: CGPoint(x: 0.36, y: 0.04),
-                    p2: CGPoint(x: 0.60, y: 0.36),
-                    p3: CGPoint(x: 0.78, y: 1.00),
-                    p4: CGPoint(x: 1.00, y: 1.00)
-                )
-                if let sharp = CIFilter(name: "CIUnsharpMask") {
-                    sharp.setValue(ci, forKey: kCIInputImageKey)
-                    sharp.setValue(1.4, forKey: kCIInputRadiusKey)
+                    sharp.setValue(1.3, forKey: kCIInputRadiusKey)
                     sharp.setValue(0.72, forKey: kCIInputIntensityKey)
                     if let out = sharp.outputImage { ci = out }
                 }
 
-            case .grayscale:
-                ci = erasePaperBackground(ci)
+            case .lighten:
+                // CamScanner "Làm sáng": 65% blend of background-erased image over original for soft natural brightness.
+                let normalized = erasePaperBackground(ci, radiusRatio: 0.0110)
+                if let blend = CIFilter(name: "CIDissolveTransition") {
+                    blend.setValue(ci, forKey: kCIInputImageKey)
+                    blend.setValue(normalized, forKey: kCIInputTargetImageKey)
+                    blend.setValue(0.65, forKey: kCIInputTimeKey)
+                    if let out = blend.outputImage {
+                        ci = out.cropped(to: ci.extent)
+                    }
+                } else {
+                    ci = normalized
+                }
+                ci = applyToneCurve(
+                    ci,
+                    p0: CGPoint(x: 0.00, y: 0.00),
+                    p1: CGPoint(x: 0.24, y: 0.18),
+                    p2: CGPoint(x: 0.54, y: 0.58),
+                    p3: CGPoint(x: 0.88, y: 0.99),
+                    p4: CGPoint(x: 1.00, y: 1.00)
+                )
+                if let sharp = CIFilter(name: "CIUnsharpMask") {
+                    sharp.setValue(ci, forKey: kCIInputImageKey)
+                    sharp.setValue(1.2, forKey: kCIInputRadiusKey)
+                    sharp.setValue(0.45, forKey: kCIInputIntensityKey)
+                    if let out = sharp.outputImage { ci = out }
+                }
+
+            case .blackAndWhite:
+                // CamScanner "Đen trắng": tight shadow erasure -> clean monochrome -> razor-sharp print B&W.
+                ci = erasePaperBackground(ci, radiusRatio: 0.0080)
                 if let desat = CIFilter(name: "CIColorControls") {
                     desat.setValue(ci, forKey: kCIInputImageKey)
                     desat.setValue(0.0, forKey: kCIInputSaturationKey)
@@ -538,15 +594,15 @@ enum DocumentScannerService {
                 ci = applyToneCurve(
                     ci,
                     p0: CGPoint(x: 0.00, y: 0.00),
-                    p1: CGPoint(x: 0.25, y: 0.14),
-                    p2: CGPoint(x: 0.55, y: 0.52),
-                    p3: CGPoint(x: 0.85, y: 1.00),
+                    p1: CGPoint(x: 0.36, y: 0.05),
+                    p2: CGPoint(x: 0.60, y: 0.38),
+                    p3: CGPoint(x: 0.79, y: 1.00),
                     p4: CGPoint(x: 1.00, y: 1.00)
                 )
                 if let sharp = CIFilter(name: "CIUnsharpMask") {
                     sharp.setValue(ci, forKey: kCIInputImageKey)
                     sharp.setValue(1.3, forKey: kCIInputRadiusKey)
-                    sharp.setValue(0.45, forKey: kCIInputIntensityKey)
+                    sharp.setValue(0.75, forKey: kCIInputIntensityKey)
                     if let out = sharp.outputImage { ci = out }
                 }
             }

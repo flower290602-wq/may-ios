@@ -881,15 +881,14 @@ struct PDFStudioView: View {
                 }
             } else if let page = currentPage {
                 GeometryReader { geo in
-                    let maxW = max(120, geo.size.width - 32)
-                    let maxH = max(120, geo.size.height - 28)
+                    let maxW = max(120, geo.size.width - 28)
+                    let maxH = max(120, geo.size.height - 24)
                     Image(uiImage: page.preview)
                         .resizable()
                         .scaledToFit()
+                        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        .shadow(color: Color.black.opacity(0.28), radius: 10, y: 4)
                         .frame(maxWidth: maxW, maxHeight: maxH)
-                        .background(Color.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        .shadow(color: Color.black.opacity(0.14), radius: 10, y: 4)
                         .frame(width: geo.size.width, height: geo.size.height)
                 }
                 .contentShape(Rectangle())
@@ -1217,27 +1216,20 @@ struct PDFStudioView: View {
     private func appendScannedImages(_ images: [UIImage], fromCameraScanner: Bool) {
         guard !images.isEmpty else { return }
         isProcessing = true
-        processingText = "Đang xóa nền & làm nét…"
+        processingText = "Đang tăng cường tài liệu…"
 
-        // Always apply CamScanner paper background erasure by default (user can tap "Gốc" anytime).
+        // Never blind-crop imported photos behind the user's back (prevents cutting off edges blocked by fingers!).
+        // Instead, apply clean CamScanner "Tăng cường" filter and open the 4-corner adjuster first for single photos.
         let defaultFilter: ScanFilterMode = .magicColor
+        let wasEmpty = pages.isEmpty
         Task {
             let built: [ScanPageItem] = await Task.detached(priority: .userInitiated) {
                 images.map { img in
                     let normalized = DocumentScannerService.normalizeUpright(img, maxEdge: 2200)
-                    let autoQuad: DocumentQuad
-                    let base: UIImage
-                    if !fromCameraScanner, let detected = DocumentScannerService.detectHighConfidencePaperQuad(in: normalized) {
-                        autoQuad = detected
-                        base = DocumentScannerService.warpDocument(normalized, quad: detected)
-                    } else {
-                        autoQuad = .fullImage
-                        base = normalized
-                    }
-                    let preview = DocumentScannerService.processPage(base, filter: defaultFilter, quarterTurns: 0)
+                    let preview = DocumentScannerService.processPage(normalized, filter: defaultFilter, quarterTurns: 0)
                     return ScanPageItem(
                         rawImage: normalized,
-                        cropQuad: autoQuad,
+                        cropQuad: .fullImage,
                         alreadyCameraScanned: fromCameraScanner,
                         filter: defaultFilter,
                         quarterTurns: 0,
@@ -1251,6 +1243,15 @@ struct PDFStudioView: View {
             selectedIndex = min(pages.count - 1, insertStart)
             isProcessing = false
             processingText = ""
+
+            // Exact CamScanner workflow: when importing a single photo, immediately show the 4-corner cropper
+            // with auto-detected corners + 2.4x loupe so user can verify/nudge in 1 second before finishing!
+            if !fromCameraScanner && wasEmpty && built.count == 1 {
+                try? await Task.sleep(nanoseconds: 240_000_000)
+                if activeFullScreen == nil, pages.count == 1 {
+                    openCornerAdjusterForCurrentPage()
+                }
+            }
         }
     }
 
