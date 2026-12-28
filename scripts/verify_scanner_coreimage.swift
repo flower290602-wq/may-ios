@@ -242,10 +242,10 @@ func runCamScannerEnhance(cgImage: CGImage) -> CGImage {
     let curve = CIFilter(name: "CIToneCurve")!
     curve.setValue(ci, forKey: kCIInputImageKey)
     curve.setValue(CIVector(cgPoint: CGPoint(x: 0.00, y: 0.00)), forKey: "inputPoint0")
-    curve.setValue(CIVector(cgPoint: CGPoint(x: 0.28, y: 0.15)), forKey: "inputPoint1")
-    curve.setValue(CIVector(cgPoint: CGPoint(x: 0.64, y: 0.58)), forKey: "inputPoint2")
-    curve.setValue(CIVector(cgPoint: CGPoint(x: 0.93, y: 0.992)), forKey: "inputPoint3")
-    curve.setValue(CIVector(cgPoint: CGPoint(x: 1.00, y: 1.00)), forKey: "inputPoint4")
+    curve.setValue(CIVector(cgPoint: CGPoint(x: 0.25, y: 0.11)), forKey: "inputPoint1")
+    curve.setValue(CIVector(cgPoint: CGPoint(x: 0.56, y: 0.38)), forKey: "inputPoint2")
+    curve.setValue(CIVector(cgPoint: CGPoint(x: 0.80, y: 0.69)), forKey: "inputPoint3")
+    curve.setValue(CIVector(cgPoint: CGPoint(x: 0.95, y: 1.00)), forKey: "inputPoint4")
     ci = curve.outputImage!
 
     if let controls = CIFilter(name: "CIColorControls") {
@@ -417,6 +417,19 @@ func verifyPaperContinuation(quad: TestQuad, occludedIndex c: Int, repairedPoint
     let hasClearContrast = (lPaper - lBg) >= 0.10
     let paperThreshold = hasClearContrast ? max(0.58 * lPaper, (lPaper + lBg) * 0.50) : (0.65 * lPaper)
 
+    func isInsideQuad(_ p: CGPoint) -> Bool {
+        var sign: CGFloat = 0
+        for i in 0..<4 {
+            let u = pts[i], v = pts[(i + 1) % 4]
+            let cross = (v.x - u.x) * (p.y - u.y) - (v.y - u.y) * (p.x - u.x)
+            if abs(cross) < 1e-6 { continue }
+            let s: CGFloat = cross > 0 ? 1 : -1
+            if sign == 0 { sign = s }
+            else if s != sign { return false }
+        }
+        return sign != 0
+    }
+
     var paperHits = 0, occluderHits = 0, total = 0
     for (v0, v1, v2) in [(pts[a], pts[c], pNew), (pts[b], pts[c], pNew)] {
         let triArea = abs((v1.x - v0.x) * (v2.y - v0.y) - (v2.x - v0.x) * (v1.y - v0.y)) * 0.5
@@ -427,7 +440,7 @@ func verifyPaperContinuation(quad: TestQuad, occludedIndex c: Int, repairedPoint
                 let t = CGFloat(itIdx) / 10.0
                 guard s + t <= 0.94 else { continue }
                 let p = CGPoint(x: v0.x + s * (v1.x - v0.x) + t * (v2.x - v0.x), y: v0.y + s * (v1.y - v0.y) + t * (v2.y - v0.y))
-                guard let px = sample(p) else { continue }
+                guard !isInsideQuad(p), let px = sample(p) else { continue }
                 total += 1
                 if px.relChroma <= 0.28 && px.luma >= paperThreshold { paperHits += 1 }
                 else if px.luma < 0.56 * lPaper || (px.r > px.g && px.g > px.b && (px.r - px.b) / max(0.08, px.r) >= 0.20) { occluderHits += 1 }

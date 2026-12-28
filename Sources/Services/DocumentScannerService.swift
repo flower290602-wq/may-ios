@@ -429,6 +429,22 @@ enum DocumentScannerService {
         var occluderHits = 0
         var totalSamples = 0
 
+        // Only evaluate pixels strictly OUTSIDE the original detected quad (prevents false positives
+        // when a 3D oblique parallelogram candidate overlaps the interior of the existing white sheet!).
+        func isInsideQuad(_ p: CGPoint) -> Bool {
+            var sign: CGFloat = 0
+            for i in 0..<4 {
+                let u = pts[i]
+                let v = pts[(i + 1) % 4]
+                let cross = (v.x - u.x) * (p.y - u.y) - (v.y - u.y) * (p.x - u.x)
+                if abs(cross) < 1e-6 { continue }
+                let s: CGFloat = cross > 0 ? 1 : -1
+                if sign == 0 { sign = s }
+                else if s != sign { return false }
+            }
+            return sign != 0
+        }
+
         let triangles: [(CGPoint, CGPoint, CGPoint)] = [
             (pts[a], pts[c], pNew),
             (pts[b], pts[c], pNew)
@@ -447,7 +463,7 @@ enum DocumentScannerService {
                         x: v0.x + s * (v1.x - v0.x) + t * (v2.x - v0.x),
                         y: v0.y + s * (v1.y - v0.y) + t * (v2.y - v0.y)
                     )
-                    guard let px = samplePixel(p) else { continue }
+                    guard !isInsideQuad(p), let px = samplePixel(p) else { continue }
                     totalSamples += 1
                     if px.relChroma <= 0.28 && px.luma >= paperThreshold {
                         paperHits += 1
@@ -890,15 +906,15 @@ enum DocumentScannerService {
                 break
 
             case .magicColor:
-                // CamScanner "Tăng cường": Dual-scale sRGB shadow erasure + crisp unbroken dotted lines + natural relit fingers!
+                // CamScanner "Tăng cường": Dual-scale sRGB shadow erasure + non-bulging tone curve keeping dotted lines & warm fingers!
                 ci = erasePaperBackground(ci, radiusRatio: 0.0110)
                 ci = applyToneCurve(
                     ci,
                     p0: CGPoint(x: 0.00, y: 0.00),
-                    p1: CGPoint(x: 0.28, y: 0.15),
-                    p2: CGPoint(x: 0.64, y: 0.58),
-                    p3: CGPoint(x: 0.93, y: 0.992),
-                    p4: CGPoint(x: 1.00, y: 1.00)
+                    p1: CGPoint(x: 0.25, y: 0.11),
+                    p2: CGPoint(x: 0.56, y: 0.38),
+                    p3: CGPoint(x: 0.80, y: 0.69),
+                    p4: CGPoint(x: 0.95, y: 1.00)
                 )
                 if let controls = CIFilter(name: "CIColorControls") {
                     controls.setValue(ci, forKey: kCIInputImageKey)
@@ -919,10 +935,10 @@ enum DocumentScannerService {
                 ci = applyToneCurve(
                     ci,
                     p0: CGPoint(x: 0.00, y: 0.00),
-                    p1: CGPoint(x: 0.30, y: 0.14),
-                    p2: CGPoint(x: 0.62, y: 0.56),
-                    p3: CGPoint(x: 0.90, y: 0.996),
-                    p4: CGPoint(x: 1.00, y: 1.00)
+                    p1: CGPoint(x: 0.27, y: 0.10),
+                    p2: CGPoint(x: 0.56, y: 0.37),
+                    p3: CGPoint(x: 0.79, y: 0.69),
+                    p4: CGPoint(x: 0.93, y: 1.00)
                 )
                 if let controls = CIFilter(name: "CIColorControls") {
                     controls.setValue(ci, forKey: kCIInputImageKey)
@@ -953,10 +969,10 @@ enum DocumentScannerService {
                 ci = applyToneCurve(
                     ci,
                     p0: CGPoint(x: 0.00, y: 0.00),
-                    p1: CGPoint(x: 0.26, y: 0.19),
-                    p2: CGPoint(x: 0.58, y: 0.60),
-                    p3: CGPoint(x: 0.92, y: 0.99),
-                    p4: CGPoint(x: 1.00, y: 1.00)
+                    p1: CGPoint(x: 0.24, y: 0.17),
+                    p2: CGPoint(x: 0.54, y: 0.50),
+                    p3: CGPoint(x: 0.80, y: 0.80),
+                    p4: CGPoint(x: 0.95, y: 1.00)
                 )
                 if let sharp = CIFilter(name: "CIUnsharpMask") {
                     sharp.setValue(ci, forKey: kCIInputImageKey)
