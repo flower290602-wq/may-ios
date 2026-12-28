@@ -1848,6 +1848,99 @@ final class MayStore: ObservableObject {
         return newJob
     }
 
+    /// Saves background-erased scanned pages as crisp JPEGs straight into the album and uploads to Google Drive.
+    func enqueueScannedImages(_ images: [UIImage], baseName: String, album: String? = nil) async throws -> Int {
+        guard !images.isEmpty else { return 0 }
+        let targetAlbum = album ?? config.album
+        let targetDrive = config.target
+        let lightMode = config.lightStorageMode
+        let cleanBase = baseName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: ".pdf", with: "", options: [.caseInsensitive, .anchored, .backwards])
+        let prefix = cleanBase.isEmpty ? DocumentScannerService.defaultPDFFileName() : cleanBase
+
+        var addedCount = 0
+        for (idx, image) in images.enumerated() {
+            let pageName = images.count == 1
+                ? MediaService.sanitizeFilename("\(prefix).jpg", fallbackExt: "jpg")
+                : MediaService.sanitizeFilename(String(format: "%@_%02d.jpg", prefix, idx + 1), fallbackExt: "jpg")
+
+            let prepared: (URL, String, Int64, Data?, Data?, UIImage?) = try await Task.detached(priority: .userInitiated) {
+                let jpegData: Data? = autoreleasepool {
+                    image.jpegData(compressionQuality: 0.90)
+                }
+                guard let jpegData else {
+                    throw MayError(.file, "Không thể xuất ảnh đã xóa nền.")
+                }
+                let tempURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("may_scan_\(UUID().uuidString).jpg")
+                try jpegData.write(to: tempURL, options: .atomic)
+                let (hash, size) = try MediaService.hashAndSize(of: tempURL)
+                let thumbData = MediaService.makeThumbnailData(from: tempURL)
+                let dispData = lightMode ? nil : MediaService.makeDisplayData(from: tempURL)
+                let decodedThumb = thumbData.flatMap { MediaService.decodeForDisplay(data: $0, maxPixelSize: 380) }
+                return (tempURL, hash, size, thumbData, dispData, decodedThumb)
+            }.value
+
+            let tempURL = prepared.0
+            let hash = prepared.1
+            let size = prepared.2
+            guard size > 0 else {
+                try? FileManager.default.removeItem(at: tempURL)
+                continue
+            }
+
+            let jobId = "\(hash)@\(targetAlbum)@\(targetDrive)"
+            if jobs.contains(where: { $0.id == jobId }) {
+                try? FileManager.default.removeItem(at: tempURL)
+                continue
+            }
+
+            _ = try store.storePendingFile(from: tempURL, for: jobId)
+            if let thumbData = prepared.3 {
+                store.saveThumbnailData(thumbData, for: jobId)
+            }
+            if let dispData = prepared.4 {
+                store.saveDisplayData(dispData, for: jobId)
+            }
+            if let thumbImg = prepared.5 {
+                thumbCache.setObject(thumbImg, forKey: jobId as NSString, cost: MediaService.imageByteCost(thumbImg))
+            }
+
+            let newJob = PhotoJob(
+                id: jobId,
+                name: pageName,
+                type: "image/jpeg",
+                hash: hash,
+                album: targetAlbum,
+                target: targetDrive,
+                route: nil,
+                created: Date().timeIntervalSince1970 * 1000 + Double(idx),
+                size: size,
+                duration: nil,
+                file: nil,
+                folder: nil,
+                label: nil,
+                remoteId: nil,
+                remoteFolder: nil,
+                assetId: nil,
+                uploadURL: nil,
+                error: "",
+                issue: ""
+            )
+
+            jobs.insert(newJob, at: 0)
+            addedCount += 1
+        }
+
+        if addedCount > 0 {
+            persistJobs()
+            pump()
+            notify(addedCount == 1 ? "Đã lưu ảnh xóa nền vào \(targetAlbum)." : "Đã lưu \(addedCount) ảnh xóa nền vào \(targetAlbum).")
+        }
+        return addedCount
+    }
+
     /// Loads raw PDF bytes for native PDFKit viewing (0ms local if pending, cached RAM from Drive if uploaded).
     func loadPDFData(for job: PhotoJob) async throws -> Data {
         if !job.isUploaded {

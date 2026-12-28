@@ -759,17 +759,27 @@ struct PDFStudioView: View {
                     }
 
                     ToolbarItem(placement: .confirmationAction) {
-                        Button {
-                            savePDFToDrive()
-                        } label: {
-                            if isExporting {
-                                ProgressView().controlSize(.small)
-                            } else {
+                        if isExporting {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Menu {
+                                Button {
+                                    savePDFToDrive()
+                                } label: {
+                                    Label("Lưu thành PDF (\(pages.count) trang)", systemImage: "doc.richtext")
+                                }
+
+                                Button {
+                                    saveImagesToDrive()
+                                } label: {
+                                    Label("Lưu ảnh đã xóa nền (\(pages.count) ảnh)", systemImage: "photo.on.rectangle.angled")
+                                }
+                            } label: {
                                 Text("Lưu Drive")
                                     .fontWeight(.semibold)
                             }
+                            .disabled(isProcessing)
                         }
-                        .disabled(isExporting || isProcessing)
                     }
                 }
             }
@@ -1207,17 +1217,27 @@ struct PDFStudioView: View {
     private func appendScannedImages(_ images: [UIImage], fromCameraScanner: Bool) {
         guard !images.isEmpty else { return }
         isProcessing = true
-        processingText = fromCameraScanner ? "Đang làm nét tài liệu…" : "Đang thêm \(images.count) trang…"
+        processingText = "Đang xóa nền & làm nét…"
 
-        let defaultFilter: ScanFilterMode = fromCameraScanner ? .magicColor : .original
+        // Always apply CamScanner paper background erasure by default (user can tap "Gốc" anytime).
+        let defaultFilter: ScanFilterMode = .magicColor
         Task {
             let built: [ScanPageItem] = await Task.detached(priority: .userInitiated) {
                 images.map { img in
                     let normalized = DocumentScannerService.normalizeUpright(img, maxEdge: 2200)
-                    let preview = DocumentScannerService.processPage(normalized, filter: defaultFilter, quarterTurns: 0)
+                    let autoQuad: DocumentQuad
+                    let base: UIImage
+                    if !fromCameraScanner, let detected = DocumentScannerService.detectHighConfidencePaperQuad(in: normalized) {
+                        autoQuad = detected
+                        base = DocumentScannerService.warpDocument(normalized, quad: detected)
+                    } else {
+                        autoQuad = .fullImage
+                        base = normalized
+                    }
+                    let preview = DocumentScannerService.processPage(base, filter: defaultFilter, quarterTurns: 0)
                     return ScanPageItem(
                         rawImage: normalized,
-                        cropQuad: .fullImage,
+                        cropQuad: autoQuad,
                         alreadyCameraScanned: fromCameraScanner,
                         filter: defaultFilter,
                         quarterTurns: 0,
@@ -1399,6 +1419,25 @@ struct PDFStudioView: View {
                     try DocumentScannerService.renderPDF(pages: finalPages, layout: layout, title: outputName)
                 }.value
                 _ = try await store.enqueueGeneratedPDF(tempURL: pdfURL, fileName: outputName, album: targetAlbum)
+                isExporting = false
+                dismiss()
+            } catch {
+                isExporting = false
+                showHint(error.localizedDescription)
+            }
+        }
+    }
+
+    private func saveImagesToDrive() {
+        guard !pages.isEmpty, !isExporting else { return }
+        isExporting = true
+        let finalPages = pages.map(\.preview)
+        let baseName = fileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetAlbum = seed.albumName
+
+        Task {
+            do {
+                _ = try await store.enqueueScannedImages(finalPages, baseName: baseName, album: targetAlbum)
                 isExporting = false
                 dismiss()
             } catch {
