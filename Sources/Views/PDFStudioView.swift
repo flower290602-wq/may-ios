@@ -147,29 +147,554 @@ private struct PDFAddPhotoPicker: UIViewControllerRepresentable {
     }
 }
 
+// MARK: - Interactive CamScanner 4-Corner Adjuster + Live 2.4x Magnifier Loupe
+
+private struct CornerAdjustSession: Identifiable {
+    let id = UUID()
+    let pageIndex: Int
+    let rawImage: UIImage
+    let initialQuad: DocumentQuad
+    let shouldAutoDetect: Bool
+}
+
+private enum DragHandle: Equatable {
+    case topLeft, topRight, bottomRight, bottomLeft
+    case topEdge, rightEdge, bottomEdge, leftEdge
+
+    var isCorner: Bool {
+        switch self {
+        case .topLeft, .topRight, .bottomRight, .bottomLeft: return true
+        default: return false
+        }
+    }
+}
+
+private struct DocumentCornerAdjusterView: View {
+    let session: CornerAdjustSession
+    let onApply: (DocumentQuad) -> Void
+    let onCancel: () -> Void
+
+    @State private var quad: DocumentQuad
+    @State private var activeHandle: DragHandle? = nil
+    @State private var dragStartQuad: DocumentQuad? = nil
+    @State private var dragStartNorm: CGPoint = .zero
+    @State private var isDetecting = false
+    @State private var statusBanner: String? = nil
+
+    init(
+        session: CornerAdjustSession,
+        onApply: @escaping (DocumentQuad) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.session = session
+        self.onApply = onApply
+        self.onCancel = onCancel
+        self._quad = State(initialValue: session.initialQuad)
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                // Top minimal header
+                HStack {
+                    Button("Hủy") { onCancel() }
+                        .foregroundColor(.white)
+
+                    Spacer()
+
+                    Text("Căn 4 góc giấy")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.white)
+
+                    Spacer()
+
+                    Button("Xong") {
+                        onApply(DocumentQuad.ordered(from: quad.points))
+                    }
+                    .font(.subheadline.weight(.bold))
+                    .foregroundColor(MayTheme.accent)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+
+                // Interactive Canvas
+                GeometryReader { geo in
+                    let canvasPad: CGFloat = 22
+                    let usable = CGRect(
+                        x: canvasPad,
+                        y: canvasPad,
+                        width: max(80, geo.size.width - canvasPad * 2),
+                        height: max(80, geo.size.height - canvasPad * 2)
+                    )
+                    let imgRect = aspectFitRect(imageSize: session.rawImage.size, inside: usable)
+
+                    ZStack(alignment: .topLeading) {
+                        Image(uiImage: session.rawImage)
+                            .resizable()
+                            .frame(width: imgRect.width, height: imgRect.height)
+                            .position(x: imgRect.midX, y: imgRect.midY)
+
+                        // Dimmed mask outside the selected quadrilateral
+                        QuadDimOverlay(quad: quad, imageRect: imgRect)
+                            .fill(Color.black.opacity(0.48), style: FillStyle(eoFill: true))
+                            .allowsHitTesting(false)
+
+                        // Crisp blue border + subtle 3x3 guide grid while dragging
+                        QuadStrokeOverlay(quad: quad, imageRect: imgRect, showGrid: activeHandle != nil)
+                            .allowsHitTesting(false)
+
+                        // Edge midpoint pills + 4 corner circular handles
+                        handlesOverlay(in: imgRect)
+                            .allowsHitTesting(false)
+
+                        // Live 2.4x Magnifier Loupe when dragging any corner
+                        if let corner = activeHandle, corner.isCorner {
+                            let normPt = point(for: corner, in: quad)
+                            let loupeSize: CGFloat = 114
+                            let placeOnRight = normPt.x < 0.45 && normPt.y < 0.45
+                            let loupeX: CGFloat = placeOnRight ? (geo.size.width - loupeSize / 2 - 14) : (loupeSize / 2 + 14)
+                            let loupeY: CGFloat = loupeSize / 2 + 12
+
+                            CornerMagnifierLoupe(
+                                image: session.rawImage,
+                                imageRect: imgRect,
+                                focusPoint: normPt,
+                                size: loupeSize,
+                                zoom: 2.4
+                            )
+                            .position(x: loupeX, y: loupeY)
+                            .allowsHitTesting(false)
+                        }
+
+                        if isDetecting {
+                            HStack(spacing: 8) {
+                                ProgressView().tint(.white).controlSize(.small)
+                                Text("Đang tìm viền giấy…")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundColor(.white)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(Color.black.opacity(0.75), in: Capsule())
+                            .position(x: geo.size.width / 2, y: geo.size.height / 2)
+                        }
+
+                        if let statusBanner {
+                            Text(statusBanner)
+                                .font(.caption.weight(.medium))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 7)
+                                .background(Color.black.opacity(0.78), in: Capsule())
+                                .position(x: geo.size.width / 2, y: geo.size.height - 20)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                            .onChanged { value in
+                                handleDragChanged(value: value, in: imgRect)
+                            }
+                            .onEnded { _ in
+                                activeHandle = nil
+                                dragStartQuad = nil
+                            }
+                    )
+                }
+
+                // Bottom quick bar
+                HStack(spacing: 12) {
+                    Button {
+                        runAutoDetect(announceNotFound: true)
+                    } label: {
+                        Label("Tự tìm", systemImage: "sparkles")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(Color.white.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isDetecting)
+
+                    Button {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            quad = .fullImage
+                        }
+                    } label: {
+                        Label("Toàn ảnh", systemImage: "arrow.up.left.and.arrow.down.right")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(Color.white.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    Button {
+                        onApply(DocumentQuad.ordered(from: quad.points))
+                    } label: {
+                        Text("Cắt & nắn")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 9)
+                            .background(MayTheme.accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 14)
+            }
+        }
+        .task {
+            if session.shouldAutoDetect {
+                runAutoDetect(announceNotFound: true)
+            }
+        }
+    }
+
+    private func aspectFitRect(imageSize: CGSize, inside container: CGRect) -> CGRect {
+        guard imageSize.width > 1, imageSize.height > 1 else { return container }
+        let scale = min(container.width / imageSize.width, container.height / imageSize.height)
+        let w = imageSize.width * scale
+        let h = imageSize.height * scale
+        return CGRect(
+            x: container.midX - w / 2,
+            y: container.midY - h / 2,
+            width: w,
+            height: h
+        )
+    }
+
+    private func screenPoint(_ norm: CGPoint, in rect: CGRect) -> CGPoint {
+        CGPoint(x: rect.minX + norm.x * rect.width, y: rect.minY + norm.y * rect.height)
+    }
+
+    private func normalizedPoint(_ screen: CGPoint, in rect: CGRect) -> CGPoint {
+        CGPoint(
+            x: min(1, max(0, (screen.x - rect.minX) / max(1, rect.width))),
+            y: min(1, max(0, (screen.y - rect.minY) / max(1, rect.height)))
+        )
+    }
+
+    private func point(for handle: DragHandle, in q: DocumentQuad) -> CGPoint {
+        switch handle {
+        case .topLeft: return q.topLeft
+        case .topRight: return q.topRight
+        case .bottomRight: return q.bottomRight
+        case .bottomLeft: return q.bottomLeft
+        case .topEdge: return midpoint(q.topLeft, q.topRight)
+        case .rightEdge: return midpoint(q.topRight, q.bottomRight)
+        case .bottomEdge: return midpoint(q.bottomRight, q.bottomLeft)
+        case .leftEdge: return midpoint(q.bottomLeft, q.topLeft)
+        }
+    }
+
+    private func midpoint(_ a: CGPoint, _ b: CGPoint) -> CGPoint {
+        CGPoint(x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5)
+    }
+
+    @ViewBuilder
+    private func handlesOverlay(in rect: CGRect) -> some View {
+        let edges: [(DragHandle, CGPoint, CGPoint)] = [
+            (.topEdge, quad.topLeft, quad.topRight),
+            (.rightEdge, quad.topRight, quad.bottomRight),
+            (.bottomEdge, quad.bottomRight, quad.bottomLeft),
+            (.leftEdge, quad.bottomLeft, quad.topLeft)
+        ]
+
+        ForEach(Array(edges.enumerated()), id: \.offset) { _, item in
+            let p1 = screenPoint(item.1, in: rect)
+            let p2 = screenPoint(item.2, in: rect)
+            let mid = midpoint(p1, p2)
+            let angle = atan2(p2.y - p1.y, p2.x - p1.x)
+            let isActive = activeHandle == item.0
+
+            Capsule()
+                .fill(isActive ? MayTheme.accent : Color.white)
+                .frame(width: 24, height: 6)
+                .overlay(Capsule().stroke(MayTheme.accent, lineWidth: 1.5))
+                .rotationEffect(Angle(radians: Double(angle)))
+                .position(mid)
+        }
+
+        let corners: [(DragHandle, CGPoint)] = [
+            (.topLeft, quad.topLeft),
+            (.topRight, quad.topRight),
+            (.bottomRight, quad.bottomRight),
+            (.bottomLeft, quad.bottomLeft)
+        ]
+
+        ForEach(Array(corners.enumerated()), id: \.offset) { _, item in
+            let pt = screenPoint(item.1, in: rect)
+            let isActive = activeHandle == item.0
+            Circle()
+                .fill(isActive ? MayTheme.accent : Color.white)
+                .frame(width: isActive ? 24 : 20, height: isActive ? 24 : 20)
+                .overlay(Circle().stroke(MayTheme.accent, lineWidth: 2.5))
+                .shadow(color: Color.black.opacity(0.45), radius: 3, y: 1)
+                .position(pt)
+        }
+    }
+
+    private func handleDragChanged(value: DragGesture.Value, in rect: CGRect) {
+        if activeHandle == nil {
+            let start = value.startLocation
+            let cornerTargets: [(DragHandle, CGPoint)] = [
+                (.topLeft, screenPoint(quad.topLeft, in: rect)),
+                (.topRight, screenPoint(quad.topRight, in: rect)),
+                (.bottomRight, screenPoint(quad.bottomRight, in: rect)),
+                (.bottomLeft, screenPoint(quad.bottomLeft, in: rect))
+            ]
+            if let nearestCorner = cornerTargets
+                .map({ ($0.0, hypot($0.1.x - start.x, $0.1.y - start.y)) })
+                .filter({ $0.1 <= 46 })
+                .min(by: { $0.1 < $1.1 }) {
+                activeHandle = nearestCorner.0
+                dragStartQuad = quad
+                dragStartNorm = normalizedPoint(start, in: rect)
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            } else {
+                let edgeTargets: [(DragHandle, CGPoint)] = [
+                    (.topEdge, screenPoint(midpoint(quad.topLeft, quad.topRight), in: rect)),
+                    (.rightEdge, screenPoint(midpoint(quad.topRight, quad.bottomRight), in: rect)),
+                    (.bottomEdge, screenPoint(midpoint(quad.bottomRight, quad.bottomLeft), in: rect)),
+                    (.leftEdge, screenPoint(midpoint(quad.bottomLeft, quad.topLeft), in: rect))
+                ]
+                if let nearestEdge = edgeTargets
+                    .map({ ($0.0, hypot($0.1.x - start.x, $0.1.y - start.y)) })
+                    .filter({ $0.1 <= 38 })
+                    .min(by: { $0.1 < $1.1 }) {
+                    activeHandle = nearestEdge.0
+                    dragStartQuad = quad
+                    dragStartNorm = normalizedPoint(start, in: rect)
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                }
+            }
+        }
+
+        guard let handle = activeHandle, let base = dragStartQuad else { return }
+        let curNorm = normalizedPoint(value.location, in: rect)
+        let dx = curNorm.x - dragStartNorm.x
+        let dy = curNorm.y - dragStartNorm.y
+
+        func moved(_ p: CGPoint) -> CGPoint {
+            CGPoint(x: min(1, max(0, p.x + dx)), y: min(1, max(0, p.y + dy)))
+        }
+
+        var candidate = base
+        switch handle {
+        case .topLeft: candidate.topLeft = curNorm
+        case .topRight: candidate.topRight = curNorm
+        case .bottomRight: candidate.bottomRight = curNorm
+        case .bottomLeft: candidate.bottomLeft = curNorm
+        case .topEdge:
+            candidate.topLeft = moved(base.topLeft)
+            candidate.topRight = moved(base.topRight)
+        case .rightEdge:
+            candidate.topRight = moved(base.topRight)
+            candidate.bottomRight = moved(base.bottomRight)
+        case .bottomEdge:
+            candidate.bottomRight = moved(base.bottomRight)
+            candidate.bottomLeft = moved(base.bottomLeft)
+        case .leftEdge:
+            candidate.bottomLeft = moved(base.bottomLeft)
+            candidate.topLeft = moved(base.topLeft)
+        }
+
+        if candidate.isStrictlyConvex && candidate.normalizedArea >= 0.04 {
+            quad = candidate
+        }
+    }
+
+    private func runAutoDetect(announceNotFound: Bool) {
+        guard !isDetecting else { return }
+        isDetecting = true
+        let img = session.rawImage
+        Task {
+            let detected = await Task.detached(priority: .userInitiated) {
+                DocumentScannerService.detectDocumentQuad(in: img)
+            }.value
+            isDetecting = false
+            if let detected {
+                withAnimation(.easeOut(duration: 0.22)) {
+                    quad = detected
+                }
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            } else if announceNotFound {
+                if quad.isFullImage {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        quad = .defaultInset
+                    }
+                }
+                showBanner("Không thấy viền giấy rõ — kéo 4 góc thủ công.")
+            }
+        }
+    }
+
+    private func showBanner(_ text: String) {
+        withAnimation(.easeOut(duration: 0.18)) {
+            statusBanner = text
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: 2_800_000_000)
+            withAnimation(.easeIn(duration: 0.2)) {
+                if statusBanner == text {
+                    statusBanner = nil
+                }
+            }
+        }
+    }
+}
+
+private struct QuadDimOverlay: Shape {
+    let quad: DocumentQuad
+    let imageRect: CGRect
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.addRect(imageRect)
+        let tl = CGPoint(x: imageRect.minX + quad.topLeft.x * imageRect.width, y: imageRect.minY + quad.topLeft.y * imageRect.height)
+        let tr = CGPoint(x: imageRect.minX + quad.topRight.x * imageRect.width, y: imageRect.minY + quad.topRight.y * imageRect.height)
+        let br = CGPoint(x: imageRect.minX + quad.bottomRight.x * imageRect.width, y: imageRect.minY + quad.bottomRight.y * imageRect.height)
+        let bl = CGPoint(x: imageRect.minX + quad.bottomLeft.x * imageRect.width, y: imageRect.minY + quad.bottomLeft.y * imageRect.height)
+        path.move(to: tl)
+        path.addLine(to: tr)
+        path.addLine(to: br)
+        path.addLine(to: bl)
+        path.closeSubpath()
+        return path
+    }
+}
+
+private struct QuadStrokeOverlay: View {
+    let quad: DocumentQuad
+    let imageRect: CGRect
+    let showGrid: Bool
+
+    private func pt(_ norm: CGPoint) -> CGPoint {
+        CGPoint(x: imageRect.minX + norm.x * imageRect.width, y: imageRect.minY + norm.y * imageRect.height)
+    }
+
+    private func lerp(_ a: CGPoint, _ b: CGPoint, _ t: CGFloat) -> CGPoint {
+        CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
+    }
+
+    var body: some View {
+        let tl = pt(quad.topLeft)
+        let tr = pt(quad.topRight)
+        let br = pt(quad.bottomRight)
+        let bl = pt(quad.bottomLeft)
+
+        ZStack {
+            if showGrid {
+                Path { p in
+                    for step in [CGFloat(1.0 / 3.0), CGFloat(2.0 / 3.0)] {
+                        p.move(to: lerp(tl, tr, step))
+                        p.addLine(to: lerp(bl, br, step))
+                        p.move(to: lerp(tl, bl, step))
+                        p.addLine(to: lerp(tr, br, step))
+                    }
+                }
+                .stroke(Color.white.opacity(0.42), lineWidth: 0.8)
+            }
+
+            Path { p in
+                p.move(to: tl)
+                p.addLine(to: tr)
+                p.addLine(to: br)
+                p.addLine(to: bl)
+                p.closeSubpath()
+            }
+            .stroke(MayTheme.accent, lineWidth: 2.2)
+        }
+    }
+}
+
+private struct CornerMagnifierLoupe: View {
+    let image: UIImage
+    let imageRect: CGRect
+    let focusPoint: CGPoint
+    let size: CGFloat
+    let zoom: CGFloat
+
+    var body: some View {
+        let lw = imageRect.width * zoom
+        let lh = imageRect.height * zoom
+
+        ZStack {
+            Color.black
+            Image(uiImage: image)
+                .resizable()
+                .frame(width: lw, height: lh)
+                .offset(
+                    x: (0.5 - focusPoint.x) * lw,
+                    y: (0.5 - focusPoint.y) * lh
+                )
+
+            // Precision crosshair right over exact corner pixel
+            Path { p in
+                p.move(to: CGPoint(x: size / 2 - 14, y: size / 2))
+                p.addLine(to: CGPoint(x: size / 2 + 14, y: size / 2))
+                p.move(to: CGPoint(x: size / 2, y: size / 2 - 14))
+                p.addLine(to: CGPoint(x: size / 2, y: size / 2 + 14))
+            }
+            .stroke(MayTheme.accent, lineWidth: 1.6)
+
+            Circle()
+                .stroke(Color.white, lineWidth: 2.5)
+        }
+        .frame(width: size, height: size)
+        .clipShape(Circle())
+        .shadow(color: Color.black.opacity(0.55), radius: 8, y: 3)
+    }
+}
+
 // MARK: - Studio Page Model
 
 private struct ScanPageItem: Identifiable {
     let id = UUID()
     let rawImage: UIImage
-    var warpedImage: UIImage?
+    var cropQuad: DocumentQuad
     let alreadyCameraScanned: Bool
-    var useAutoScan: Bool
     var filter: ScanFilterMode
     var quarterTurns: Int = 0
     var preview: UIImage
 
-    var activeBaseImage: UIImage {
-        if useAutoScan, let warpedImage {
-            return warpedImage
-        }
-        return rawImage
+    var hasCustomCrop: Bool {
+        !cropQuad.isFullImage
     }
 }
 
-private struct PDFSharePayload: Identifiable {
-    let id = UUID()
-    let url: URL
+private enum StudioFullScreenModal: Identifiable {
+    case documentScanner
+    case cornerAdjust(CornerAdjustSession)
+
+    var id: String {
+        switch self {
+        case .documentScanner: return "scanner"
+        case .cornerAdjust(let s): return "corner-\(s.id.uuidString)"
+        }
+    }
+}
+
+private enum StudioSheetModal: Identifiable {
+    case addPhotos
+    case share(UUID, URL)
+
+    var id: String {
+        switch self {
+        case .addPhotos: return "addPhotos"
+        case .share(let uid, _): return "share-\(uid.uuidString)"
+        }
+    }
 }
 
 // MARK: - Minimal Apple-Style CamScanner & PDF Studio
@@ -188,9 +713,8 @@ struct PDFStudioView: View {
     @State private var isProcessing = false
     @State private var processingText = ""
     @State private var isExporting = false
-    @State private var showDocumentScanner = false
-    @State private var showPhotoAdder = false
-    @State private var sharePayload: PDFSharePayload? = nil
+    @State private var activeFullScreen: StudioFullScreenModal? = nil
+    @State private var activeSheet: StudioSheetModal? = nil
     @State private var inlineHint: String? = nil
     @State private var didBootstrap = false
 
@@ -249,30 +773,49 @@ struct PDFStudioView: View {
                     }
                 }
             }
-            .fullScreenCover(isPresented: $showDocumentScanner) {
-                DocumentCameraScannerView(
-                    onScanned: { scannedImages in
-                        showDocumentScanner = false
-                        appendScannedImages(scannedImages, fromCameraScanner: true)
-                    },
-                    onCancel: {
-                        showDocumentScanner = false
-                        if pages.isEmpty && seed.autoLaunchScanner && seed.initialJobs.isEmpty {
-                            dismiss()
+            .fullScreenCover(item: $activeFullScreen) { modal in
+                switch modal {
+                case .documentScanner:
+                    DocumentCameraScannerView(
+                        onScanned: { scannedImages in
+                            activeFullScreen = nil
+                            appendScannedImages(scannedImages, fromCameraScanner: true)
+                        },
+                        onCancel: {
+                            activeFullScreen = nil
+                            if pages.isEmpty && seed.autoLaunchScanner && seed.initialJobs.isEmpty {
+                                dismiss()
+                            }
                         }
-                    }
-                )
-                .ignoresSafeArea()
-            }
-            .sheet(isPresented: $showPhotoAdder) {
-                PDFAddPhotoPicker { pickedImages in
-                    appendScannedImages(pickedImages, fromCameraScanner: false)
+                    )
+                    .ignoresSafeArea()
+
+                case .cornerAdjust(let session):
+                    DocumentCornerAdjusterView(
+                        session: session,
+                        onApply: { newQuad in
+                            activeFullScreen = nil
+                            applyQuad(newQuad, toIndex: session.pageIndex)
+                        },
+                        onCancel: {
+                            activeFullScreen = nil
+                        }
+                    )
                 }
             }
-            .sheet(item: $sharePayload) { payload in
-                ActivityShareSheet(items: [payload.url]) {
-                    try? FileManager.default.removeItem(at: payload.url.deletingLastPathComponent())
-                    sharePayload = nil
+            .sheet(item: $activeSheet) { modal in
+                switch modal {
+                case .addPhotos:
+                    PDFAddPhotoPicker { pickedImages in
+                        activeSheet = nil
+                        appendScannedImages(pickedImages, fromCameraScanner: false)
+                    }
+
+                case .share(_, let url):
+                    ActivityShareSheet(items: [url]) {
+                        try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+                        activeSheet = nil
+                    }
                 }
             }
             .task {
@@ -398,7 +941,7 @@ struct PDFStudioView: View {
             HStack(spacing: 12) {
                 if DocumentCameraScannerView.isSupported {
                     Button {
-                        showDocumentScanner = true
+                        activeFullScreen = .documentScanner
                     } label: {
                         Label("Quét máy ảnh", systemImage: "doc.viewfinder")
                             .font(.subheadline.weight(.semibold))
@@ -407,7 +950,7 @@ struct PDFStudioView: View {
                 }
 
                 Button {
-                    showPhotoAdder = true
+                    activeSheet = .addPhotos
                 } label: {
                     Label("Chọn ảnh", systemImage: "photo.on.rectangle")
                         .font(.subheadline.weight(.semibold))
@@ -462,7 +1005,7 @@ struct PDFStudioView: View {
                 }
             }
 
-            // 2. Page Filmstrip + Quick Reorder
+            // 2. Page Filmstrip
             if pages.count > 1 {
                 ScrollViewReader { proxy in
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -512,13 +1055,13 @@ struct PDFStudioView: View {
 
             // 3. Minimal Action Bar
             HStack(spacing: 0) {
-                if let page = currentPage, !page.alreadyCameraScanned {
+                if let page = currentPage {
                     toolButton(
-                        icon: page.useAutoScan ? "viewfinder.circle.fill" : "viewfinder",
-                        title: "Tự căn",
-                        active: page.useAutoScan
+                        icon: page.hasCustomCrop ? "viewfinder.circle.fill" : "crop",
+                        title: "Căn góc",
+                        active: page.hasCustomCrop
                     ) {
-                        toggleAutoScanCurrentPage()
+                        openCornerAdjusterForCurrentPage()
                     }
                 }
 
@@ -538,22 +1081,22 @@ struct PDFStudioView: View {
                 Menu {
                     if DocumentCameraScannerView.isSupported {
                         Button {
-                            showDocumentScanner = true
+                            activeFullScreen = .documentScanner
                         } label: {
                             Label("Quét thêm bằng máy ảnh", systemImage: "doc.viewfinder")
                         }
                     }
                     Button {
-                        showPhotoAdder = true
+                        activeSheet = .addPhotos
                     } label: {
                         Label("Chọn thêm ảnh từ iPhone", systemImage: "photo.on.rectangle")
                     }
-                    if pages.contains(where: { !$0.alreadyCameraScanned && !$0.useAutoScan }) {
+                    if pages.contains(where: { !$0.alreadyCameraScanned }) {
                         Divider()
                         Button {
                             autoScanAllPages()
                         } label: {
-                            Label("Tự động scan tất cả ảnh", systemImage: "sparkles")
+                            Label("Tự động nhận diện tất cả", systemImage: "sparkles")
                         }
                     }
                 } label: {
@@ -656,9 +1199,8 @@ struct PDFStudioView: View {
         }
 
         if seed.autoLaunchScanner && DocumentCameraScannerView.isSupported {
-            // Wait for parent fullScreenCover presentation animation to finish before presenting camera scanner.
             try? await Task.sleep(nanoseconds: 380_000_000)
-            showDocumentScanner = true
+            activeFullScreen = .documentScanner
         }
     }
 
@@ -675,9 +1217,8 @@ struct PDFStudioView: View {
                     let preview = DocumentScannerService.processPage(normalized, filter: defaultFilter, quarterTurns: 0)
                     return ScanPageItem(
                         rawImage: normalized,
-                        warpedImage: nil,
+                        cropQuad: .fullImage,
                         alreadyCameraScanned: fromCameraScanner,
-                        useAutoScan: fromCameraScanner,
                         filter: defaultFilter,
                         quarterTurns: 0,
                         preview: preview
@@ -693,19 +1234,59 @@ struct PDFStudioView: View {
         }
     }
 
+    private func openCornerAdjusterForCurrentPage() {
+        guard !pages.isEmpty, !isProcessing else { return }
+        let idx = min(max(0, selectedIndex), pages.count - 1)
+        let page = pages[idx]
+        let shouldAuto = page.cropQuad.isFullImage && !page.alreadyCameraScanned
+        let session = CornerAdjustSession(
+            pageIndex: idx,
+            rawImage: page.rawImage,
+            initialQuad: page.cropQuad,
+            shouldAutoDetect: shouldAuto
+        )
+        activeFullScreen = .cornerAdjust(session)
+    }
+
+    private func applyQuad(_ newQuad: DocumentQuad, toIndex idx: Int) {
+        guard idx >= 0 && idx < pages.count else { return }
+        let raw = pages[idx].rawImage
+        let currentFilter = pages[idx].filter
+        let nextFilter: ScanFilterMode = (!newQuad.isFullImage && currentFilter == .original) ? .magicColor : currentFilter
+        let turns = pages[idx].quarterTurns
+
+        isProcessing = true
+        processingText = "Đang nắn thẳng tài liệu…"
+        Task {
+            let rendered: UIImage = await Task.detached(priority: .userInitiated) {
+                let warped = DocumentScannerService.warpDocument(raw, quad: newQuad)
+                return DocumentScannerService.processPage(warped, filter: nextFilter, quarterTurns: turns)
+            }.value
+
+            if idx < pages.count {
+                pages[idx].cropQuad = newQuad
+                pages[idx].filter = nextFilter
+                pages[idx].preview = rendered
+            }
+            isProcessing = false
+            processingText = ""
+        }
+    }
+
     private func applyFilter(_ mode: ScanFilterMode, toAll: Bool) {
         guard !pages.isEmpty, !isProcessing else { return }
         let targetIndices = toAll ? Array(pages.indices) : [min(max(0, selectedIndex), pages.count - 1)]
-        let snapshots: [(Int, UIImage, Int)] = targetIndices.map { idx in
-            (idx, pages[idx].activeBaseImage, pages[idx].quarterTurns)
+        let snapshots: [(Int, UIImage, DocumentQuad, Int)] = targetIndices.map { idx in
+            (idx, pages[idx].rawImage, pages[idx].cropQuad, pages[idx].quarterTurns)
         }
 
         isProcessing = true
         processingText = toAll ? "Đang áp bộ lọc \(mode.label)…" : ""
         Task {
             let rendered: [(Int, UIImage)] = await Task.detached(priority: .userInitiated) {
-                snapshots.map { idx, base, turns in
-                    (idx, DocumentScannerService.processPage(base, filter: mode, quarterTurns: turns))
+                snapshots.map { idx, raw, quad, turns in
+                    let base = DocumentScannerService.warpDocument(raw, quad: quad)
+                    return (idx, DocumentScannerService.processPage(base, filter: mode, quarterTurns: turns))
                 }
             }.value
 
@@ -718,95 +1299,41 @@ struct PDFStudioView: View {
         }
     }
 
-    private func toggleAutoScanCurrentPage() {
-        guard !pages.isEmpty, !isProcessing else { return }
-        let idx = min(max(0, selectedIndex), pages.count - 1)
-        let current = pages[idx]
-
-        if current.useAutoScan {
-            // Revert to uncropped original image.
-            let base = current.rawImage
-            let filter = current.filter
-            let turns = current.quarterTurns
-            isProcessing = true
-            Task {
-                let rendered = await Task.detached(priority: .userInitiated) {
-                    DocumentScannerService.processPage(base, filter: filter, quarterTurns: turns)
-                }.value
-                if idx < pages.count {
-                    pages[idx].useAutoScan = false
-                    pages[idx].preview = rendered
-                }
-                isProcessing = false
-            }
-            return
-        }
-
-        // Run Apple Vision ML document detection + perspective correction.
-        let raw = current.rawImage
-        let existingWarp = current.warpedImage
-        let nextFilter: ScanFilterMode = (current.filter == .original) ? .magicColor : current.filter
-        let turns = current.quarterTurns
-
-        isProcessing = true
-        processingText = "Đang nhận diện tài liệu…"
-        Task {
-            let result: (UIImage?, UIImage?) = await Task.detached(priority: .userInitiated) {
-                let warped = existingWarp ?? DocumentScannerService.autoDetectAndWarpDocument(in: raw)
-                guard let warped else { return (nil, nil) }
-                let processed = DocumentScannerService.processPage(warped, filter: nextFilter, quarterTurns: turns)
-                return (warped, processed)
-            }.value
-
-            isProcessing = false
-            processingText = ""
-            if let warped = result.0, let processed = result.1, idx < pages.count {
-                pages[idx].warpedImage = warped
-                pages[idx].useAutoScan = true
-                pages[idx].filter = nextFilter
-                pages[idx].preview = processed
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            } else {
-                showHint("Không thấy viền giấy rõ trong ảnh này.")
-            }
-        }
-    }
-
     private func autoScanAllPages() {
         guard !pages.isEmpty, !isProcessing else { return }
-        let targets = pages.indices.filter { !pages[$0].alreadyCameraScanned && !pages[$0].useAutoScan }
+        let targets = pages.indices.filter { !pages[$0].alreadyCameraScanned }
         guard !targets.isEmpty else { return }
 
-        let snapshots: [(Int, UIImage, UIImage?, ScanFilterMode, Int)] = targets.map { idx in
+        let snapshots: [(Int, UIImage, ScanFilterMode, Int)] = targets.map { idx in
             let p = pages[idx]
             let nextFilter: ScanFilterMode = (p.filter == .original) ? .magicColor : p.filter
-            return (idx, p.rawImage, p.warpedImage, nextFilter, p.quarterTurns)
+            return (idx, p.rawImage, nextFilter, p.quarterTurns)
         }
 
         isProcessing = true
-        processingText = "Đang tự căn \(snapshots.count) trang…"
+        processingText = "Đang nhận diện \(snapshots.count) trang…"
         Task {
-            let results: [(Int, UIImage, ScanFilterMode, UIImage)] = await Task.detached(priority: .userInitiated) {
-                var out: [(Int, UIImage, ScanFilterMode, UIImage)] = []
-                for (idx, raw, cachedWarp, filter, turns) in snapshots {
-                    guard let warped = cachedWarp ?? DocumentScannerService.autoDetectAndWarpDocument(in: raw) else {
+            let results: [(Int, DocumentQuad, ScanFilterMode, UIImage)] = await Task.detached(priority: .userInitiated) {
+                var out: [(Int, DocumentQuad, ScanFilterMode, UIImage)] = []
+                for (idx, raw, filter, turns) in snapshots {
+                    guard let quad = DocumentScannerService.detectDocumentQuad(in: raw) else {
                         continue
                     }
+                    let warped = DocumentScannerService.warpDocument(raw, quad: quad)
                     let rendered = DocumentScannerService.processPage(warped, filter: filter, quarterTurns: turns)
-                    out.append((idx, warped, filter, rendered))
+                    out.append((idx, quad, filter, rendered))
                 }
                 return out
             }.value
 
-            for (idx, warped, filter, rendered) in results where idx < pages.count {
-                pages[idx].warpedImage = warped
-                pages[idx].useAutoScan = true
+            for (idx, quad, filter, rendered) in results where idx < pages.count {
+                pages[idx].cropQuad = quad
                 pages[idx].filter = filter
                 pages[idx].preview = rendered
             }
             isProcessing = false
             processingText = ""
-            showHint(results.isEmpty ? "Không nhận diện được viền giấy." : "Đã tự căn \(results.count) / \(snapshots.count) trang.")
+            showHint(results.isEmpty ? "Chưa thấy viền giấy rõ — bấm Căn góc để chỉnh tay." : "Đã nhận diện \(results.count) / \(snapshots.count) trang.")
         }
     }
 
@@ -814,13 +1341,15 @@ struct PDFStudioView: View {
         guard !pages.isEmpty, !isProcessing else { return }
         let idx = min(max(0, selectedIndex), pages.count - 1)
         let nextTurns = (pages[idx].quarterTurns + 1) % 4
-        let base = pages[idx].activeBaseImage
+        let raw = pages[idx].rawImage
+        let quad = pages[idx].cropQuad
         let filter = pages[idx].filter
 
         isProcessing = true
         Task {
             let rendered = await Task.detached(priority: .userInitiated) {
-                DocumentScannerService.processPage(base, filter: filter, quarterTurns: nextTurns)
+                let base = DocumentScannerService.warpDocument(raw, quad: quad)
+                return DocumentScannerService.processPage(base, filter: filter, quarterTurns: nextTurns)
             }.value
             if idx < pages.count {
                 pages[idx].quarterTurns = nextTurns
@@ -895,7 +1424,7 @@ struct PDFStudioView: View {
                 try? FileManager.default.removeItem(at: pdfURL)
                 isExporting = false
                 if let wrapped {
-                    sharePayload = PDFSharePayload(url: wrapped)
+                    activeSheet = .share(UUID(), wrapped)
                 } else {
                     showHint("Không xuất được tệp để chia sẻ.")
                 }
