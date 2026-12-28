@@ -403,15 +403,12 @@ enum DocumentScannerService {
         }
     }
 
-    /// CamScanner-grade sRGB Morphological Closing (Max -> Min) + Chroma Protection + Illumination Division:
-    /// 1) Runs inside true sRGB CIContext (zero gamma-2.2 shadow clamping or color-cast squaring!).
-    /// 2) Morphological Closing (CIMorphologyMaximum then CIMorphologyMinimum) erases all ink strokes
-    ///    while pulling sharp shadow edges RIGHT BACK to their true pixel boundary (ZERO shadow halo band!).
-    /// 3) Chroma protection mask shields wide saturated objects (fingers, ID photos) from bleaching white.
-    /// 4) CIDivideBlendMode (`Original / Background`) turns shadowed/yellow paper into pure #FFFFFF.
-    private static func erasePaperBackground(_ ci: CIImage, radiusRatio: CGFloat = 0.011) -> CIImage {
+    /// CamScanner-grade sRGB Morphological Closing (Max -> Min) + Wide-Chroma Protection + Illumination Division:
+    /// Returns `(normalizedImage, wideChromaMask)` where `wideChromaMask` is 0 on all paper/text/ink/stamps
+    /// and 1 ONLY on wide saturated objects (>22px across, like fingers or ID photos) so they stay natural!
+    private static func erasePaperBackground(_ ci: CIImage, radiusRatio: CGFloat = 0.011) -> (normalized: CIImage, wideChromaMask: CIImage?) {
         let extent = ci.extent
-        guard extent.width > 16, extent.height > 16 else { return ci }
+        guard extent.width > 16, extent.height > 16 else { return (ci, nil) }
 
         let scale: CGFloat = 0.35
         let smallExtent = CGRect(
@@ -452,7 +449,9 @@ enum DocumentScannerService {
             }
         }
 
-        // Step B: Protect wide saturated regions (fingers, photos) from being bleached white by local division.
+        // Step B: Build wide-chroma mask from closed `bg` (thin stamps/pens are already gone in `bg`,
+        // so mask = 0 on text/ink/stamps and mask = 1 ONLY on wide fingers / ID photos!).
+        var fullChromaMask: CIImage? = nil
         var bgSafe = bg
         if let desat = CIFilter(name: "CIColorControls"),
            let diff = CIFilter(name: "CIDifferenceBlendMode"),
@@ -485,7 +484,15 @@ enum DocumentScannerService {
                             maskBlur.setValue(2.0, forKey: kCIInputRadiusKey)
                             if let mb = maskBlur.outputImage { satMask = mb.cropped(to: smallExtent) }
                         }
-                        let neutralRef = CIImage(color: CIColor(red: 0.94, green: 0.94, blue: 0.94, alpha: 1.0))
+                        let invScaleX = extent.width / max(1, smallExtent.width)
+                        let invScaleY = extent.height / max(1, smallExtent.height)
+                        fullChromaMask = satMask
+                            .clampedToExtent()
+                            .transformed(by: CGAffineTransform(scaleX: invScaleX, y: invScaleY))
+                            .transformed(by: CGAffineTransform(translationX: extent.origin.x, y: extent.origin.y))
+                            .cropped(to: extent)
+
+                        let neutralRef = CIImage(color: CIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0))
                             .cropped(to: smallExtent)
                         blendMask.setValue(bg, forKey: kCIInputBackgroundImageKey)
                         blendMask.setValue(neutralRef, forKey: kCIInputImageKey)
@@ -517,7 +524,7 @@ enum DocumentScannerService {
         }
 
         // Step D: Flat-field division (Original / PaperBackground) clamped cleanly to [0...1] sRGB.
-        guard let divide = CIFilter(name: "CIDivideBlendMode") else { return ci }
+        guard let divide = CIFilter(name: "CIDivideBlendMode") else { return (ci, fullChromaMask) }
         divide.setValue(ci, forKey: kCIInputBackgroundImageKey)
         divide.setValue(bgSafe, forKey: kCIInputImageKey)
         var divided = (divide.outputImage ?? ci).cropped(to: extent)
@@ -530,7 +537,15 @@ enum DocumentScannerService {
                 divided = out.cropped(to: extent)
             }
         }
-        return divided
+        return (divided, fullChromaMask)
+    }
+
+    private static func preserveWideChroma(enhanced: CIImage, original: CIImage, mask: CIImage?) -> CIImage {
+        guard let mask, let blend = CIFilter(name: "CIBlendWithMask") else { return enhanced }
+        blend.setValue(enhanced, forKey: kCIInputBackgroundImageKey)
+        blend.setValue(original, forKey: kCIInputImageKey)
+        blend.setValue(mask, forKey: kCIInputMaskImageKey)
+        return (blend.outputImage ?? enhanced).cropped(to: enhanced.extent)
     }
 
     private static func applyToneCurve(
@@ -574,13 +589,15 @@ enum DocumentScannerService {
                 ci = ci.oriented(.left)
             }
 
+            let originalCI = ci
             switch filter {
             case .original:
                 break
 
             case .magicColor:
-                // CamScanner "Tăng cường": sRGB Closing shadow removal + crisp unbroken text/dots + natural color.
-                ci = erasePaperBackground(ci, radiusRatio: 0.0110)
+                // CamScanner "Tăng cường": sRGB Closing shadow removal + crisp unbroken text/dots + natural fingers/photos.
+                let res = erasePaperBackground(ci, radiusRatio: 0.0110)
+                ci = res.normalized
                 ci = applyToneCurve(
                     ci,
                     p0: CGPoint(x: 0.00, y: 0.00),
@@ -601,10 +618,12 @@ enum DocumentScannerService {
                     sharp.setValue(0.68, forKey: kCIInputIntensityKey)
                     if let out = sharp.outputImage { ci = out }
                 }
+                ci = preserveWideChroma(enhanced: ci, original: originalCI, mask: res.wideChromaMask)
 
             case .noShadow:
                 // CamScanner "Không bóng": tighter 0.85% Closing nukes even harsh phone/hand shadows & paper folds!
-                ci = erasePaperBackground(ci, radiusRatio: 0.0085)
+                let res = erasePaperBackground(ci, radiusRatio: 0.0085)
+                ci = res.normalized
                 ci = applyToneCurve(
                     ci,
                     p0: CGPoint(x: 0.00, y: 0.00),
@@ -625,19 +644,20 @@ enum DocumentScannerService {
                     sharp.setValue(0.72, forKey: kCIInputIntensityKey)
                     if let out = sharp.outputImage { ci = out }
                 }
+                ci = preserveWideChroma(enhanced: ci, original: originalCI, mask: res.wideChromaMask)
 
             case .lighten:
                 // CamScanner "Làm sáng": 65% blend of background-erased image over original for soft natural brightness.
-                let normalized = erasePaperBackground(ci, radiusRatio: 0.0110)
+                let res = erasePaperBackground(ci, radiusRatio: 0.0110)
                 if let blend = CIFilter(name: "CIDissolveTransition") {
                     blend.setValue(ci, forKey: kCIInputImageKey)
-                    blend.setValue(normalized, forKey: kCIInputTargetImageKey)
+                    blend.setValue(res.normalized, forKey: kCIInputTargetImageKey)
                     blend.setValue(0.65, forKey: kCIInputTimeKey)
                     if let out = blend.outputImage {
                         ci = out.cropped(to: ci.extent)
                     }
                 } else {
-                    ci = normalized
+                    ci = res.normalized
                 }
                 ci = applyToneCurve(
                     ci,
@@ -653,10 +673,12 @@ enum DocumentScannerService {
                     sharp.setValue(0.45, forKey: kCIInputIntensityKey)
                     if let out = sharp.outputImage { ci = out }
                 }
+                ci = preserveWideChroma(enhanced: ci, original: originalCI, mask: res.wideChromaMask)
 
             case .blackAndWhite:
                 // CamScanner "Đen trắng": tight shadow erasure -> clean monochrome -> razor-sharp print B&W.
-                ci = erasePaperBackground(ci, radiusRatio: 0.0080)
+                let res = erasePaperBackground(ci, radiusRatio: 0.0080)
+                ci = res.normalized
                 if let desat = CIFilter(name: "CIColorControls") {
                     desat.setValue(ci, forKey: kCIInputImageKey)
                     desat.setValue(0.0, forKey: kCIInputSaturationKey)

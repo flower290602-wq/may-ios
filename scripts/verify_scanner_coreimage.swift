@@ -57,7 +57,8 @@ func makeTestDocumentCGImage(width: Int, height: Int) -> CGImage {
 }
 
 func runCamScannerEnhance(cgImage: CGImage) -> CGImage {
-    var ci = CIImage(cgImage: cgImage)
+    let originalCI = CIImage(cgImage: cgImage)
+    var ci = originalCI
     let extent = ci.extent
     let scale: CGFloat = 0.35
     let smallExtent = CGRect(
@@ -90,6 +91,7 @@ func runCamScannerEnhance(cgImage: CGImage) -> CGImage {
         if let out = blur.outputImage { bg = out.cropped(to: smallExtent) }
     }
 
+    var fullChromaMask: CIImage? = nil
     var bgSafe = bg
     if let desat = CIFilter(name: "CIColorControls"),
        let diff = CIFilter(name: "CIDifferenceBlendMode"),
@@ -122,7 +124,15 @@ func runCamScannerEnhance(cgImage: CGImage) -> CGImage {
                         maskBlur.setValue(2.0, forKey: kCIInputRadiusKey)
                         if let mb = maskBlur.outputImage { satMask = mb.cropped(to: smallExtent) }
                     }
-                    let neutralRef = CIImage(color: CIColor(red: 0.94, green: 0.94, blue: 0.94, alpha: 1.0))
+                    let invScaleX = extent.width / max(1, smallExtent.width)
+                    let invScaleY = extent.height / max(1, smallExtent.height)
+                    fullChromaMask = satMask
+                        .clampedToExtent()
+                        .transformed(by: CGAffineTransform(scaleX: invScaleX, y: invScaleY))
+                        .transformed(by: CGAffineTransform(translationX: extent.origin.x, y: extent.origin.y))
+                        .cropped(to: extent)
+
+                    let neutralRef = CIImage(color: CIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0))
                         .cropped(to: smallExtent)
                     blendMask.setValue(bg, forKey: kCIInputBackgroundImageKey)
                     blendMask.setValue(neutralRef, forKey: kCIInputImageKey)
@@ -182,6 +192,15 @@ func runCamScannerEnhance(cgImage: CGImage) -> CGImage {
         sharp.setValue(1.2, forKey: kCIInputRadiusKey)
         sharp.setValue(0.68, forKey: kCIInputIntensityKey)
         if let out = sharp.outputImage { ci = out }
+    }
+
+    if let mask = fullChromaMask, let preserve = CIFilter(name: "CIBlendWithMask") {
+        preserve.setValue(ci, forKey: kCIInputBackgroundImageKey)
+        preserve.setValue(originalCI, forKey: kCIInputImageKey)
+        preserve.setValue(mask, forKey: kCIInputMaskImageKey)
+        if let out = preserve.outputImage {
+            ci = out.cropped(to: extent)
+        }
     }
 
     return ciContext.createCGImage(ci, from: extent)!
