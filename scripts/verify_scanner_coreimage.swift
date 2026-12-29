@@ -764,12 +764,12 @@ func renderFlatDeskScene(bg: [CGFloat], paper: [CGFloat]) -> CGImage {
     return c.makeImage()!
 }
 let boxQuad = TestQuad(topLeft: CGPoint(x: 0.15, y: 0.15), topRight: CGPoint(x: 0.85, y: 0.15), bottomRight: CGPoint(x: 0.85, y: 0.85), bottomLeft: CGPoint(x: 0.15, y: 0.85))
-let lightGreyScene = renderFlatDeskScene(bg: [196/255, 195/255, 193/255, 1], paper: [225/255, 224/255, 222/255, 1])
+let lightGreyScene = renderFlatDeskScene(bg: [196.0 / 255.0, 195.0 / 255.0, 193.0 / 255.0, 1.0], paper: [225.0 / 255.0, 224.0 / 255.0, 222.0 / 255.0, 1.0])
 let lightGreyOut = refineDetectedQuad(boxQuad, in: lightGreyScene)
 print(" 14. Light-grey desk preserved: \(lightGreyOut == boxQuad)")
 check(lightGreyOut == boxQuad, "False expansion onto light-grey desk: \(lightGreyOut)")
 
-let creamScene = renderFlatDeskScene(bg: [230/255, 214/255, 192/255, 1], paper: [225/255, 224/255, 222/255, 1])
+let creamScene = renderFlatDeskScene(bg: [230.0 / 255.0, 214.0 / 255.0, 192.0 / 255.0, 1.0], paper: [225.0 / 255.0, 224.0 / 255.0, 222.0 / 255.0, 1.0])
 let creamOut = refineDetectedQuad(boxQuad, in: creamScene)
 print(" 15. Warm cream desk preserved: \(creamOut == boxQuad)")
 check(creamOut == boxQuad, "False expansion onto warm cream desk: \(creamOut)")
