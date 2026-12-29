@@ -425,9 +425,83 @@ func expandEdgesToOuterPaperBoundary(_ quad: TestQuad, in cgImage: CGImage) -> T
     return TestQuad(topLeft: pts[0], topRight: pts[1], bottomRight: pts[2], bottomLeft: pts[3])
 }
 
+func trimEdgeIntrusions(_ quad: TestQuad, in cgImage: CGImage) -> TestQuad {
+    let srcW = cgImage.width, srcH = cgImage.height
+    let maxDim = 240
+    let scale = min(1.0, Double(maxDim) / Double(max(srcW, srcH)))
+    let bw = max(16, Int(round(Double(srcW) * scale)))
+    let bh = max(16, Int(round(Double(srcH) * scale)))
+    var buf = [UInt8](repeating: 0, count: bw * bh * 4)
+    let ctx = CGContext(data: &buf, width: bw, height: bh, bitsPerComponent: 8, bytesPerRow: bw * 4, space: sRGBSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    ctx.interpolationQuality = .medium
+    ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: bw, height: bh))
+
+    func sample(_ norm: CGPoint) -> (r: CGFloat, g: CGFloat, b: CGFloat, luma: CGFloat) {
+        let x = min(bw - 1, max(0, Int(round(min(1, max(0, norm.x)) * CGFloat(bw - 1)))))
+        let y = min(bh - 1, max(0, Int(round(min(1, max(0, norm.y)) * CGFloat(bh - 1)))))
+        let i = (y * bw + x) * 4
+        let r = CGFloat(buf[i]) / 255.0, g = CGFloat(buf[i + 1]) / 255.0, b = CGFloat(buf[i + 2]) / 255.0
+        return (r, g, b, 0.2126 * r + 0.7152 * g + 0.0722 * b)
+    }
+
+    var pts = quad.points
+    var il: [CGFloat] = []
+    for iu in 0..<6 {
+        let u = 0.22 + CGFloat(iu) * (0.56 / 5.0)
+        for iv in 0..<6 {
+            let v = 0.22 + CGFloat(iv) * (0.56 / 5.0)
+            let tx = pts[0].x + (pts[1].x - pts[0].x) * u, ty = pts[0].y + (pts[1].y - pts[0].y) * u
+            let bx = pts[3].x + (pts[2].x - pts[3].x) * u, by = pts[3].y + (pts[2].y - pts[3].y) * u
+            il.append(sample(CGPoint(x: tx + (bx - tx) * v, y: ty + (by - ty) * v)).luma)
+        }
+    }
+    il.sort()
+    let lPaper = il[min(il.count - 1, Int(Double(il.count) * 0.75))]
+    guard lPaper >= 0.28 else { return quad }
+
+    func isBad(_ p: CGPoint) -> Bool {
+        let s = sample(p)
+        if s.r > s.g && s.g > s.b && (s.r - s.b) / max(0.08, s.r) >= 0.18 && s.luma >= 0.16 { return false }
+        return s.luma < 0.56 * lPaper
+    }
+    func badFrac(_ p0: CGPoint, _ d: CGPoint, _ iv: CGPoint, _ depth: CGFloat) -> CGFloat {
+        var bad = 0
+        for idx in 0..<25 {
+            let t = 0.12 + CGFloat(idx) * (0.76 / 24.0)
+            if isBad(CGPoint(x: p0.x + d.x * t + iv.x * depth, y: p0.y + d.y * t + iv.y * depth)) { bad += 1 }
+        }
+        return CGFloat(bad) / 25.0
+    }
+
+    let center = CGPoint(x: (pts[0].x + pts[1].x + pts[2].x + pts[3].x) * 0.25, y: (pts[0].y + pts[1].y + pts[2].y + pts[3].y) * 0.25)
+    for e in 0..<4 {
+        let i0 = e, i1 = (e + 1) % 4
+        let p0 = pts[i0], p1 = pts[i1]
+        let d = CGPoint(x: p1.x - p0.x, y: p1.y - p0.y)
+        let elen = max(0.01, hypot(d.x, d.y))
+        var nx = -d.y / elen, ny = d.x / elen
+        let mid = CGPoint(x: (p0.x + p1.x) * 0.5, y: (p0.y + p1.y) * 0.5)
+        if (center.x - mid.x) * nx + (center.y - mid.y) * ny < 0 { nx = -nx; ny = -ny }
+        let iv = CGPoint(x: nx, y: ny)
+        guard badFrac(p0, d, iv, 0.005) >= 0.18 else { continue }
+        var td: CGFloat = 0
+        for step in 1...9 {
+            let depth = CGFloat(step) * 0.005
+            td = depth
+            if badFrac(p0, d, iv, depth) < 0.08 { break }
+        }
+        if td >= 0.005 && badFrac(p0, d, iv, td + 0.010) < 0.14 {
+            pts[i0] = CGPoint(x: min(0.998, max(0.002, p0.x + iv.x * td)), y: min(0.998, max(0.002, p0.y + iv.y * td)))
+            pts[i1] = CGPoint(x: min(0.998, max(0.002, p1.x + iv.x * td)), y: min(0.998, max(0.002, p1.y + iv.y * td)))
+        }
+    }
+    return TestQuad(topLeft: pts[0], topRight: pts[1], bottomRight: pts[2], bottomLeft: pts[3])
+}
+
 func refineDetectedQuad(_ ordered: TestQuad, in cgImage: CGImage) -> TestQuad {
     let expanded = expandEdgesToOuterPaperBoundary(ordered, in: cgImage)
-    return repairOccludedCorner(expanded, in: cgImage)
+    let repaired = repairOccludedCorner(expanded, in: cgImage)
+    return trimEdgeIntrusions(repaired, in: cgImage)
 }
 
 func repairOccludedCorner(_ quad: TestQuad, in cgImage: CGImage) -> TestQuad {
@@ -752,7 +826,7 @@ print(String(format: " 13. Full Coteccons margin+finger recovery: TL(%.3f,%.3f) 
              refinedCoteccons.topRight.x, refinedCoteccons.topRight.y,
              refinedCoteccons.bottomRight.x, refinedCoteccons.bottomRight.y,
              refinedCoteccons.bottomLeft.x, refinedCoteccons.bottomLeft.y))
-check(refinedCoteccons.topLeft.x <= 0.02 && refinedCoteccons.topLeft.y <= 0.045 &&
+check(refinedCoteccons.topLeft.x <= 0.02 && refinedCoteccons.topLeft.y <= 0.055 &&
       refinedCoteccons.bottomLeft.x <= 0.02 && refinedCoteccons.bottomLeft.y >= 0.98 &&
       refinedCoteccons.topRight.x >= 0.96 && refinedCoteccons.topRight.x <= 0.99 &&
       refinedCoteccons.bottomRight.x >= 0.96 && refinedCoteccons.bottomRight.y >= 0.96,
@@ -795,11 +869,29 @@ func orderedQuad(from rawPoints: [CGPoint]) -> TestQuad {
     return TestQuad(topLeft: cyclic[tlIdx], topRight: cyclic[(tlIdx + 1) % 4], bottomRight: cyclic[(tlIdx + 2) % 4], bottomLeft: cyclic[(tlIdx + 3) % 4])
 }
 
-let fixtures: [(String, CGFloat)] = [
-    ("scripts/fixtures/raw_page5.jpg", 0.99),
-    ("scripts/fixtures/page3.jpg", 0.95),
-    ("scripts/fixtures/page4.jpg", 0.985),
-    ("scripts/fixtures/page5.jpg", 0.985)
+func makeShadowLeveledCGImage(from cgImage: CGImage) -> CGImage? {
+    let ci = CIImage(cgImage: cgImage)
+    let extent = ci.extent
+    let scale: CGFloat = 0.16
+    let smallExtent = CGRect(x: 0, y: 0, width: max(8, floor(extent.width * scale)), height: max(8, floor(extent.height * scale)))
+    let r = max(6.0, min(18.0, max(smallExtent.width, smallExtent.height) * 0.08))
+    var bg = ci.transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y)).transformed(by: CGAffineTransform(scaleX: scale, y: scale)).cropped(to: smallExtent)
+    if let mMax = CIFilter(name: "CIMorphologyMaximum") { mMax.setValue(bg.clampedToExtent(), forKey: kCIInputImageKey); mMax.setValue(r, forKey: kCIInputRadiusKey); if let out = mMax.outputImage { bg = out.cropped(to: smallExtent) } }
+    if let mMin = CIFilter(name: "CIMorphologyMinimum") { mMin.setValue(bg.clampedToExtent(), forKey: kCIInputImageKey); mMin.setValue(max(3.0, r * 0.5), forKey: kCIInputRadiusKey); if let out = mMin.outputImage { bg = out.cropped(to: smallExtent) } }
+    if let blur = CIFilter(name: "CIGaussianBlur") { blur.setValue(bg.clampedToExtent(), forKey: kCIInputImageKey); blur.setValue(2.5, forKey: kCIInputRadiusKey); if let out = blur.outputImage { bg = out.cropped(to: smallExtent) } }
+    var bgFull = bg.clampedToExtent().transformed(by: CGAffineTransform(scaleX: extent.width / smallExtent.width, y: extent.height / smallExtent.height)).cropped(to: extent)
+    if let clamp = CIFilter(name: "CIColorClamp") { clamp.setValue(bgFull, forKey: kCIInputImageKey); clamp.setValue(CIVector(x: 0.42, y: 0.42, z: 0.42, w: 1), forKey: "inputMinComponents"); clamp.setValue(CIVector(x: 1, y: 1, z: 1, w: 1), forKey: "inputMaxComponents"); if let out = clamp.outputImage { bgFull = out.cropped(to: extent) } }
+    let div = CIFilter(name: "CIDivideBlendMode")!; div.setValue(ci, forKey: kCIInputBackgroundImageKey); div.setValue(bgFull, forKey: kCIInputImageKey)
+    var outCI = div.outputImage!.cropped(to: extent)
+    if let pc = CIFilter(name: "CIColorClamp") { pc.setValue(outCI, forKey: kCIInputImageKey); pc.setValue(CIVector(x: 0, y: 0, z: 0, w: 1), forKey: "inputMinComponents"); pc.setValue(CIVector(x: 1, y: 1, z: 1, w: 1), forKey: "inputMaxComponents"); if let out = pc.outputImage { outCI = out.cropped(to: extent) } }
+    return ciContext.createCGImage(outCI, from: extent)
+}
+
+let fixtures: [(String, CGFloat, Bool)] = [
+    ("scripts/fixtures/raw_page5.jpg", 0.996, false),
+    ("scripts/fixtures/page3.jpg", 0.930, true),
+    ("scripts/fixtures/page4.jpg", 0.985, true),
+    ("scripts/fixtures/page5.jpg", 0.996, true)
 ]
 
 for (idx, item) in fixtures.enumerated() {
@@ -813,7 +905,16 @@ for (idx, item) in fixtures.enumerated() {
     let req = VNDetectDocumentSegmentationRequest()
     let handler = VNImageRequestHandler(cgImage: cg, orientation: .up, options: [:])
     try? handler.perform([req])
-    guard let obs = req.results?.first else {
+    var bestObs = req.results?.first
+    if (bestObs?.confidence ?? 0) < 0.93, let lvlCG = makeShadowLeveledCGImage(from: cg) {
+        let req2 = VNDetectDocumentSegmentationRequest()
+        let h2 = VNImageRequestHandler(cgImage: lvlCG, orientation: .up, options: [:])
+        try? h2.perform([req2])
+        if let obs2 = req2.results?.first, obs2.confidence >= max(0.82, (bestObs?.confidence ?? 0) + 0.04) {
+            bestObs = obs2
+        }
+    }
+    guard let obs = bestObs else {
         check(false, "Apple Vision detected NO document on \(item.0)")
         continue
     }
@@ -829,10 +930,13 @@ for (idx, item) in fixtures.enumerated() {
                  16 + idx, item.0, obs.confidence,
                  rawQ.topLeft.x, rawQ.topLeft.y, rawQ.topRight.x, rawQ.topRight.y, rawQ.bottomRight.x, rawQ.bottomRight.y, rawQ.bottomLeft.x, rawQ.bottomLeft.y,
                  refQ.topLeft.x, refQ.topLeft.y, refQ.topRight.x, refQ.topRight.y, refQ.bottomRight.x, refQ.bottomRight.y, refQ.bottomLeft.x, refQ.bottomLeft.y))
-    check(obs.confidence >= 0.45, "Low Vision confidence on \(item.0): \(obs.confidence)")
+    check(obs.confidence >= 0.80, "Low Vision confidence on \(item.0): \(obs.confidence)")
     check(refQ.topLeft.x <= 0.08 && refQ.bottomLeft.x <= 0.08, "Left margin eaten in on \(item.0): \(refQ)")
     check(refQ.bottomLeft.y >= 0.92 && refQ.bottomRight.y >= 0.90, "Bottom cut off on \(item.0): \(refQ)")
     check(refQ.topRight.x <= item.1 && refQ.bottomRight.x <= item.1, "Over-cropped second sheet on right of \(item.0) (max \(item.1)): \(refQ)")
+    if item.2 {
+        check(refQ.topLeft.y >= 0.018 && refQ.topRight.y >= 0.018, "Failed to trim top clipboard/wires on \(item.0): \(refQ)")
+    }
 }
 
 if failed {

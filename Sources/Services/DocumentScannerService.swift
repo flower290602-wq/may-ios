@@ -253,13 +253,143 @@ enum DocumentScannerService {
         let aspect = CGFloat(cgImage.height) / max(1, CGFloat(cgImage.width))
         let expanded = expandEdgesToOuterPaperBoundary(ordered, in: cgImage)
         let repaired = repairOccludedCorner(expanded, in: cgImage)
+        let base: DocumentQuad
         if repaired.isStrictlyConvex && repaired.hasPlausibleAngles(minDegrees: 38, maxDegrees: 142, aspectRatio: aspect) {
-            return repaired
+            base = repaired
+        } else if expanded.isStrictlyConvex && expanded.hasPlausibleAngles(minDegrees: 38, maxDegrees: 142, aspectRatio: aspect) {
+            base = expanded
+        } else {
+            base = ordered
         }
-        if expanded.isStrictlyConvex && expanded.hasPlausibleAngles(minDegrees: 38, maxDegrees: 142, aspectRatio: aspect) {
-            return expanded
+        let trimmed = trimEdgeIntrusions(base, in: cgImage)
+        if trimmed.isStrictlyConvex && trimmed.hasPlausibleAngles(minDegrees: 38, maxDegrees: 142, aspectRatio: aspect) {
+            return trimmed
         }
-        return ordered
+        return base
+    }
+
+    /// Trims thin non-paper background wedges (such as a metal clipboard clip or dark cables dipping into
+    /// a curved paper edge, up to 4.5% max) while explicitly protecting warm skin-tone fingers holding the sheet.
+    static func trimEdgeIntrusions(_ quad: DocumentQuad, in cgImage: CGImage) -> DocumentQuad {
+        let srcW = cgImage.width
+        let srcH = cgImage.height
+        guard srcW > 16, srcH > 16 else { return quad }
+
+        let maxDim = 240
+        let scale = min(1.0, Double(maxDim) / Double(max(srcW, srcH)))
+        let bw = max(16, Int(round(Double(srcW) * scale)))
+        let bh = max(16, Int(round(Double(srcH) * scale)))
+
+        var buf = [UInt8](repeating: 0, count: bw * bh * 4)
+        guard let ctx = CGContext(
+            data: &buf,
+            width: bw,
+            height: bh,
+            bitsPerComponent: 8,
+            bytesPerRow: bw * 4,
+            space: sRGBSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return quad
+        }
+        ctx.interpolationQuality = .medium
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: bw, height: bh))
+
+        func sampleRGBLuma(_ norm: CGPoint) -> (r: CGFloat, g: CGFloat, b: CGFloat, luma: CGFloat) {
+            let x = min(bw - 1, max(0, Int(round(min(1, max(0, norm.x)) * CGFloat(bw - 1)))))
+            let y = min(bh - 1, max(0, Int(round(min(1, max(0, norm.y)) * CGFloat(bh - 1)))))
+            let i = (y * bw + x) * 4
+            let r = CGFloat(buf[i]) / 255.0
+            let g = CGFloat(buf[i + 1]) / 255.0
+            let b = CGFloat(buf[i + 2]) / 255.0
+            return (r, g, b, 0.2126 * r + 0.7152 * g + 0.0722 * b)
+        }
+
+        var pts = quad.points
+        var interiorLumas: [CGFloat] = []
+        for iu in 0..<6 {
+            let u = 0.22 + CGFloat(iu) * (0.56 / 5.0)
+            for iv in 0..<6 {
+                let v = 0.22 + CGFloat(iv) * (0.56 / 5.0)
+                let tx = pts[0].x + (pts[1].x - pts[0].x) * u
+                let ty = pts[0].y + (pts[1].y - pts[0].y) * u
+                let bx = pts[3].x + (pts[2].x - pts[3].x) * u
+                let by = pts[3].y + (pts[2].y - pts[3].y) * u
+                interiorLumas.append(sampleRGBLuma(CGPoint(x: tx + (bx - tx) * v, y: ty + (by - ty) * v)).luma)
+            }
+        }
+        interiorLumas.sort()
+        guard !interiorLumas.isEmpty else { return quad }
+        let lPaper = interiorLumas[min(interiorLumas.count - 1, Int(Double(interiorLumas.count) * 0.75))]
+        guard lPaper >= 0.28 else { return quad }
+
+        func isNonSkinIntrusion(_ p: CGPoint) -> Bool {
+            let s = sampleRGBLuma(p)
+            // Protect warm skin fingers holding the edge so bottom/side fingers never trigger inward trimming!
+            if s.r > s.g && s.g > s.b && (s.r - s.b) / max(0.08, s.r) >= 0.18 && s.luma >= 0.16 {
+                return false
+            }
+            return s.luma < 0.56 * lPaper
+        }
+
+        func badFraction(p0: CGPoint, d: CGPoint, inVec: CGPoint, depth: CGFloat) -> CGFloat {
+            var bad = 0
+            let count = 25
+            for idx in 0..<count {
+                let t = 0.12 + CGFloat(idx) * (0.76 / CGFloat(count - 1))
+                let pt = CGPoint(x: p0.x + d.x * t + inVec.x * depth, y: p0.y + d.y * t + inVec.y * depth)
+                if isNonSkinIntrusion(pt) { bad += 1 }
+            }
+            return CGFloat(bad) / CGFloat(count)
+        }
+
+        let center = CGPoint(
+            x: (pts[0].x + pts[1].x + pts[2].x + pts[3].x) * 0.25,
+            y: (pts[0].y + pts[1].y + pts[2].y + pts[3].y) * 0.25
+        )
+
+        for e in 0..<4 {
+            let i0 = e
+            let i1 = (e + 1) % 4
+            let p0 = pts[i0]
+            let p1 = pts[i1]
+            let d = CGPoint(x: p1.x - p0.x, y: p1.y - p0.y)
+            let elen = max(0.01, hypot(d.x, d.y))
+            var nx = -d.y / elen
+            var ny = d.x / elen
+            let mid = CGPoint(x: (p0.x + p1.x) * 0.5, y: (p0.y + p1.y) * 0.5)
+            // Point INWARD toward quad center
+            if (center.x - mid.x) * nx + (center.y - mid.y) * ny < 0 {
+                nx = -nx
+                ny = -ny
+            }
+            let inVec = CGPoint(x: nx, y: ny)
+
+            let outerBad = badFraction(p0: p0, d: d, inVec: inVec, depth: 0.005)
+            guard outerBad >= 0.18 else { continue }
+
+            var trimDepth: CGFloat = 0
+            for step in 1...9 { // max 4.5% inward trim
+                let depth = CGFloat(step) * 0.005
+                let bad = badFraction(p0: p0, d: d, inVec: inVec, depth: depth)
+                trimDepth = depth
+                if bad < 0.08 { break }
+            }
+
+            let verifyBad = badFraction(p0: p0, d: d, inVec: inVec, depth: trimDepth + 0.010)
+            if trimDepth >= 0.005 && verifyBad < 0.14 {
+                pts[i0] = CGPoint(
+                    x: min(0.998, max(0.002, p0.x + inVec.x * trimDepth)),
+                    y: min(0.998, max(0.002, p0.y + inVec.y * trimDepth))
+                )
+                pts[i1] = CGPoint(
+                    x: min(0.998, max(0.002, p1.x + inVec.x * trimDepth)),
+                    y: min(0.998, max(0.002, p1.y + inVec.y * trimDepth))
+                )
+            }
+        }
+
+        return DocumentQuad(topLeft: pts[0], topRight: pts[1], bottomRight: pts[2], bottomLeft: pts[3])
     }
 
     /// Walks outward from each detected edge to verify whether Apple Vision ate into the paper
@@ -782,13 +912,30 @@ enum DocumentScannerService {
             // never confused by inner printed tables or floor tiles!).
             let segRequest = VNDetectDocumentSegmentationRequest()
             let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
+            var rawSegConfidence: Float = 0
             if (try? handler.perform([segRequest])) != nil,
                let segObs = segRequest.results?.first,
                segObs.confidence >= 0.45 {
+                rawSegConfidence = segObs.confidence
                 evaluate(segObs, sourceBonus: 0.25)
-                if let bestSeg = candidates.first, bestSeg.quad.normalizedArea >= 0.12 {
-                    return bestSeg.quad
+            }
+
+            // Pass 1B: If harsh shadow across the paper lowered raw ML confidence (< 0.93), run a shadow-leveled
+            // ML segmentation pass (floors dark background at 0.42 so dark desks/clipboards stay dark while
+            // shadowed white paper levels out to uniform white, raising Vision confidence to ~0.98!).
+            if rawSegConfidence < 0.93,
+               let shadowLeveledCG = makeShadowLeveledDetectionImage(from: cgImage) {
+                let leveledSeg = VNDetectDocumentSegmentationRequest()
+                let leveledHandler = VNImageRequestHandler(cgImage: shadowLeveledCG, orientation: .up, options: [:])
+                if (try? leveledHandler.perform([leveledSeg])) != nil,
+                   let lvlObs = leveledSeg.results?.first,
+                   lvlObs.confidence >= max(0.82, rawSegConfidence + 0.04) {
+                    evaluate(lvlObs, sourceBonus: 0.28)
                 }
+            }
+
+            if let bestSeg = candidates.max(by: { $0.score < $1.score }), bestSeg.quad.normalizedArea >= 0.12 {
+                return bestSeg.quad
             }
 
             // Pass 2 (Fallback only if ML segmentation found no paper): Geometric rectangle detector on raw image.
@@ -827,6 +974,73 @@ enum DocumentScannerService {
 
             return candidates.max(by: { $0.score < $1.score })?.quad
         }
+    }
+
+    /// Builds a shadow-leveled copy specifically for `VNDetectDocumentSegmentationRequest` when harsh
+    /// shadows confuse raw segmentation: floors the wide illumination map at `0.42` sRGB so dark desks,
+    /// wires, and clipboards STAY dark while shadowed paper (`>= 0.42`) becomes uniform bright white!
+    private static func makeShadowLeveledDetectionImage(from cgImage: CGImage) -> CGImage? {
+        let ci = CIImage(cgImage: cgImage)
+        let extent = ci.extent
+        guard extent.width > 32, extent.height > 32 else { return nil }
+
+        let scale: CGFloat = 0.16
+        let smallExtent = CGRect(
+            x: 0,
+            y: 0,
+            width: max(8, floor(extent.width * scale)),
+            height: max(8, floor(extent.height * scale))
+        )
+        let r = max(6.0, min(18.0, max(smallExtent.width, smallExtent.height) * 0.08))
+        var bg = ci
+            .transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
+            .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            .cropped(to: smallExtent)
+
+        if let mMax = CIFilter(name: "CIMorphologyMaximum") {
+            mMax.setValue(bg.clampedToExtent(), forKey: kCIInputImageKey)
+            mMax.setValue(r, forKey: kCIInputRadiusKey)
+            if let out = mMax.outputImage { bg = out.cropped(to: smallExtent) }
+        }
+        if let mMin = CIFilter(name: "CIMorphologyMinimum") {
+            mMin.setValue(bg.clampedToExtent(), forKey: kCIInputImageKey)
+            mMin.setValue(max(3.0, r * 0.5), forKey: kCIInputRadiusKey)
+            if let out = mMin.outputImage { bg = out.cropped(to: smallExtent) }
+        }
+        if let blur = CIFilter(name: "CIGaussianBlur") {
+            blur.setValue(bg.clampedToExtent(), forKey: kCIInputImageKey)
+            blur.setValue(2.5, forKey: kCIInputRadiusKey)
+            if let out = blur.outputImage { bg = out.cropped(to: smallExtent) }
+        }
+
+        let invX = extent.width / max(1, smallExtent.width)
+        let invY = extent.height / max(1, smallExtent.height)
+        var bgFull = bg
+            .clampedToExtent()
+            .transformed(by: CGAffineTransform(scaleX: invX, y: invY))
+            .transformed(by: CGAffineTransform(translationX: extent.origin.x, y: extent.origin.y))
+            .cropped(to: extent)
+
+        // Floor at 0.42 sRGB (RGB 107): shadowed paper (110..245) divides to ~1.0 white, while dark desks/wires stay dark!
+        if let clamp = CIFilter(name: "CIColorClamp") {
+            clamp.setValue(bgFull, forKey: kCIInputImageKey)
+            clamp.setValue(CIVector(x: 0.42, y: 0.42, z: 0.42, w: 1.0), forKey: "inputMinComponents")
+            clamp.setValue(CIVector(x: 1.0, y: 1.0, z: 1.0, w: 1.0), forKey: "inputMaxComponents")
+            if let out = clamp.outputImage { bgFull = out.cropped(to: extent) }
+        }
+
+        guard let div = CIFilter(name: "CIDivideBlendMode") else { return nil }
+        div.setValue(ci, forKey: kCIInputBackgroundImageKey)
+        div.setValue(bgFull, forKey: kCIInputImageKey)
+        guard var outCI = div.outputImage?.cropped(to: extent) else { return nil }
+
+        if let postClamp = CIFilter(name: "CIColorClamp") {
+            postClamp.setValue(outCI, forKey: kCIInputImageKey)
+            postClamp.setValue(CIVector(x: 0, y: 0, z: 0, w: 1), forKey: "inputMinComponents")
+            postClamp.setValue(CIVector(x: 1, y: 1, z: 1, w: 1), forKey: "inputMaxComponents")
+            if let out = postClamp.outputImage { outCI = out.cropped(to: extent) }
+        }
+        return ciContext.createCGImage(outCI, from: extent)
     }
 
     private static func makeEdgeBoostedImage(from cgImage: CGImage) -> CGImage? {
