@@ -320,6 +320,110 @@ struct TestQuad: Equatable {
     }
 }
 
+func expandEdgesToOuterPaperBoundary(_ quad: TestQuad, in cgImage: CGImage) -> TestQuad {
+    let srcW = cgImage.width, srcH = cgImage.height
+    let maxDim = 240
+    let scale = min(1.0, Double(maxDim) / Double(max(srcW, srcH)))
+    let bw = max(16, Int(round(Double(srcW) * scale)))
+    let bh = max(16, Int(round(Double(srcH) * scale)))
+
+    var buf = [UInt8](repeating: 0, count: bw * bh * 4)
+    let ctx = CGContext(data: &buf, width: bw, height: bh, bitsPerComponent: 8, bytesPerRow: bw * 4, space: sRGBSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    ctx.interpolationQuality = .medium
+    ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: bw, height: bh))
+
+    struct Px { let r: CGFloat; let g: CGFloat; let b: CGFloat; let luma: CGFloat; let relChroma: CGFloat }
+    func sample(_ norm: CGPoint) -> Px? {
+        guard norm.x >= 0.0, norm.x <= 1.0, norm.y >= 0.0, norm.y <= 1.0 else { return nil }
+        let x = min(bw - 1, max(0, Int(round(norm.x * CGFloat(bw - 1)))))
+        let y = min(bh - 1, max(0, Int(round(norm.y * CGFloat(bh - 1)))))
+        let i = (y * bw + x) * 4
+        let r = CGFloat(buf[i]) / 255.0, g = CGFloat(buf[i + 1]) / 255.0, b = CGFloat(buf[i + 2]) / 255.0
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        let maxC = max(r, max(g, b)), minC = min(r, min(g, b))
+        return Px(r: r, g: g, b: b, luma: luma, relChroma: (maxC - minC) / max(0.08, maxC))
+    }
+    func matches(_ px: Px, _ rr: CGFloat, _ rg: CGFloat, _ rb: CGFloat, _ rl: CGFloat, _ maxDrop: CGFloat) -> Bool {
+        guard px.luma >= 0.30, px.relChroma <= 0.22 else { return false }
+        guard px.luma >= rl - maxDrop, px.luma <= rl + 0.20 else { return false }
+        let ip = 1.0 / max(0.15, px.luma), ir = 1.0 / max(0.15, rl)
+        return max(abs(px.r * ip - rr * ir), max(abs(px.g * ip - rg * ir), abs(px.b * ip - rb * ir))) <= 0.10
+    }
+    func med(_ v: [CGFloat]) -> CGFloat { let s = v.sorted(); return s.isEmpty ? 0 : s[s.count / 2] }
+
+    var pts = quad.points
+    let aspect = CGFloat(srcH) / max(1, CGFloat(srcW))
+    for _ in 0..<2 {
+        let center = CGPoint(x: (pts[0].x + pts[1].x + pts[2].x + pts[3].x) * 0.25, y: (pts[0].y + pts[1].y + pts[2].y + pts[3].y) * 0.25)
+        for e in 0..<4 {
+            let i0 = e, i1 = (e + 1) % 4
+            let p0 = pts[i0], p1 = pts[i1]
+            let dx = p1.x - p0.x, dy = p1.y - p0.y, len = max(0.01, hypot(dx, dy))
+            var nx = -dy / len, ny = dx / len
+            let mid = CGPoint(x: (p0.x + p1.x) * 0.5, y: (p0.y + p1.y) * 0.5)
+            if (mid.x - center.x) * nx + (mid.y - center.y) * ny < 0 { nx = -nx; ny = -ny }
+            var reaches: [CGFloat] = []
+            for sIdx in 0..<15 {
+                let t = 0.08 + CGFloat(sIdx) * (0.84 / 14.0)
+                let bp = CGPoint(x: p0.x + dx * t, y: p0.y + dy * t)
+                var bestRef: Px? = nil
+                for din in [CGFloat(0.025), CGFloat(0.045), CGFloat(0.065)] {
+                    if let px = sample(CGPoint(x: bp.x - nx * din, y: bp.y - ny * din)), px.relChroma <= 0.22, px.luma >= 0.28 {
+                        if bestRef == nil || px.luma > bestRef!.luma { bestRef = px }
+                    }
+                }
+                guard let ref = bestRef else { reaches.append(0); continue }
+                let baseL = ref.luma
+                var cr = ref.r, cg = ref.g, cb = ref.b, cl = ref.luma
+                var reach: CGFloat = 0, misses = 0
+                for step in 1...15 {
+                    let dist = CGFloat(step) * 0.012
+                    let cand = CGPoint(x: bp.x + nx * dist, y: bp.y + ny * dist)
+                    if cand.x <= 0.003 || cand.x >= 0.997 || cand.y <= 0.003 || cand.y >= 0.997 {
+                        if misses == 0 && (reach > 0 || step == 1) { reach = dist }
+                        break
+                    }
+                    if let px = sample(cand), matches(px, cr, cg, cb, cl, step <= 2 ? 0.065 : 0.075), px.luma >= baseL - 0.12 {
+                        reach = dist; misses = 0
+                        cr = 0.72 * cr + 0.28 * px.r; cg = 0.72 * cg + 0.28 * px.g; cb = 0.72 * cb + 0.28 * px.b; cl = 0.72 * cl + 0.28 * px.luma
+                    } else {
+                        misses += 1; if misses >= 2 { break }
+                    }
+                }
+                reaches.append(reach)
+            }
+            let medAll = med(reaches), head = Array(reaches.prefix(5)), tail = Array(reaches.suffix(5))
+            let med0 = med(head), med1 = med(tail)
+            let wholeFrac = CGFloat(reaches.filter { $0 >= 0.020 }.count) / CGFloat(reaches.count)
+            var nextPts = pts
+            if medAll >= 0.022 && wholeFrac >= 0.60 {
+                let s0 = med0 >= 0.020 ? max(medAll, med0) : medAll
+                let s1 = med1 >= 0.020 ? max(medAll, med1) : medAll
+                nextPts[i0] = CGPoint(x: min(0.998, max(0.002, p0.x + nx * s0)), y: min(0.998, max(0.002, p0.y + ny * s0)))
+                nextPts[i1] = CGPoint(x: min(0.998, max(0.002, p1.x + nx * s1)), y: min(0.998, max(0.002, p1.y + ny * s1)))
+            } else {
+                let hf = CGFloat(head.filter { $0 >= 0.024 }.count) / CGFloat(head.count)
+                let tf = CGFloat(tail.filter { $0 >= 0.024 }.count) / CGFloat(tail.count)
+                if med0 >= 0.028 && hf >= 0.80 {
+                    nextPts[i0] = CGPoint(x: min(0.998, max(0.002, p0.x + nx * med0)), y: min(0.998, max(0.002, p0.y + ny * med0)))
+                }
+                if med1 >= 0.028 && tf >= 0.80 {
+                    nextPts[i1] = CGPoint(x: min(0.998, max(0.002, p1.x + nx * med1)), y: min(0.998, max(0.002, p1.y + ny * med1)))
+                }
+            }
+            let tq = TestQuad(topLeft: nextPts[0], topRight: nextPts[1], bottomRight: nextPts[2], bottomLeft: nextPts[3])
+            let angs = tq.metricInteriorAngles(aspectRatio: aspect)
+            if tq.isStrictlyConvex && angs.allSatisfy({ $0 >= 38 && $0 <= 142 }) { pts = nextPts }
+        }
+    }
+    return TestQuad(topLeft: pts[0], topRight: pts[1], bottomRight: pts[2], bottomLeft: pts[3])
+}
+
+func refineDetectedQuad(_ ordered: TestQuad, in cgImage: CGImage) -> TestQuad {
+    let expanded = expandEdgesToOuterPaperBoundary(ordered, in: cgImage)
+    return repairOccludedCorner(expanded, in: cgImage)
+}
+
 func repairOccludedCorner(_ quad: TestQuad, in cgImage: CGImage) -> TestQuad {
     let aspect = CGFloat(cgImage.height) / max(1, CGFloat(cgImage.width))
     let pts = quad.points
@@ -335,10 +439,10 @@ func repairOccludedCorner(_ quad: TestQuad, in cgImage: CGImage) -> TestQuad {
         let a = (c + 3) % 4
         let b = (c + 1) % 4
         let maxOther = max(angles[o], max(angles[a], angles[b]))
-        guard angles[c] >= 100.0,
-              angles[c] - maxOther >= 8.0,
-              angles[a] < 91.0,
-              angles[b] < 91.0,
+        guard angles[c] >= 98.5,
+              angles[c] - maxOther >= 7.5,
+              min(angles[a], angles[b]) < 86.0,
+              max(angles[a], angles[b]) <= 97.0,
               abs(angles[o] - 90.0) <= 14.0 else { continue }
 
         let mPara = CGPoint(x: metric[a].x + metric[b].x - metric[o].x, y: metric[a].y + metric[b].y - metric[o].y)
@@ -346,7 +450,7 @@ func repairOccludedCorner(_ quad: TestQuad, in cgImage: CGImage) -> TestQuad {
         let distNew = hypot(mPara.x - metric[o].x, mPara.y - metric[o].y)
         guard distNew > distOld + 0.04 * diag else { continue }
 
-        let pPara = CGPoint(x: min(0.995, max(0.005, mPara.x)), y: min(0.995, max(0.005, mPara.y / aspect)))
+        let pPara = CGPoint(x: min(0.998, max(0.002, mPara.x)), y: min(0.998, max(0.002, mPara.y / aspect)))
         var repairedPts = pts
         repairedPts[c] = pPara
         let candidate = TestQuad(topLeft: repairedPts[0], topRight: repairedPts[1], bottomRight: repairedPts[2], bottomLeft: repairedPts[3])
@@ -413,7 +517,7 @@ func verifyPaperContinuation(quad: TestQuad, occludedIndex c: Int, repairedPoint
         }
     }
     bgSamples.sort()
-    let lBg: CGFloat = bgSamples.isEmpty ? lPaper * 0.5 : bgSamples[bgSamples.count / 2]
+    let lBg: CGFloat = bgSamples.isEmpty ? lPaper * 0.42 : bgSamples[bgSamples.count / 2]
     let hasClearContrast = (lPaper - lBg) >= 0.10
     let paperThreshold = hasClearContrast ? max(0.58 * lPaper, (lPaper + lBg) * 0.50) : (0.65 * lPaper)
 
@@ -598,11 +702,79 @@ let trapQuad = TestQuad(
     bottomLeft: CGPoint(x: 0.06, y: 0.90)
 )
 let trapScene = renderSyntheticScene(width: 600, height: 800, paperQuad: trapQuad, addFingers: false)
-let trapOut = repairOccludedCorner(trapQuad, in: trapScene)
+let trapOut = refineDetectedQuad(trapQuad, in: trapScene)
 print(" 12. Real 3D symmetric trapezoid preserved: \(trapOut == trapQuad)")
 check(trapOut == trapQuad, "False positive! Real 3D trapezoid was altered!")
+
+// 13. Full Coteccons inner-table + finger-occluded recovery:
+// White paper fills x=[0.00..0.98], y=[0.00..1.00] (only narrow dark right strip + tiny top-center wedge + 3 bottom fingers),
+// while Apple Vision locked onto the inner printed table border at x=0.105, y=0.069 AND indented BR to y=0.788!
+func renderInnerTableCotecconsScene(width: Int, height: Int) -> CGImage {
+    var buf = [UInt8](repeating: 0, count: width * height * 4)
+    let c = CGContext(data: &buf, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4, space: sRGBSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    // Dark desk background
+    c.setFillColor(CGColor(colorSpace: sRGBSpace, components: [0.18, 0.18, 0.17, 1.0])!)
+    c.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    // White paper covering x=[0..0.98], y=[0..1.00] (slightly shadowed on left like real photo)
+    c.setFillColor(CGColor(colorSpace: sRGBSpace, components: [0.64, 0.63, 0.61, 1.0])!)
+    c.fill(CGRect(x: 0, y: 0, width: CGFloat(width) * 0.98, height: CGFloat(height)))
+    // Tiny dark wedge at top-center x=[0.44..0.78], top 3%
+    c.setFillColor(CGColor(colorSpace: sRGBSpace, components: [0.05, 0.05, 0.05, 1.0])!)
+    c.fill(CGRect(x: CGFloat(width) * 0.44, y: CGFloat(height) * 0.965, width: CGFloat(width) * 0.34, height: CGFloat(height) * 0.035))
+    // Thin inner black table border at x=0.105, top y=0.069
+    c.setStrokeColor(CGColor(colorSpace: sRGBSpace, components: [0.10, 0.10, 0.10, 1.0])!)
+    c.setLineWidth(2.0)
+    c.stroke(CGRect(x: CGFloat(width) * 0.105, y: CGFloat(height) * 0.03, width: CGFloat(width) * 0.84, height: CGFloat(height) * 0.90))
+    // 3 shadowed fingers holding bottom edge
+    c.setFillColor(CGColor(colorSpace: sRGBSpace, components: [0.37, 0.28, 0.22, 1.0])!)
+    for fx in [0.31, 0.56, 0.74] as [CGFloat] {
+        let rx = fx * CGFloat(width), rw = 0.08 * CGFloat(width), rh = 0.18 * CGFloat(height)
+        c.fill(CGRect(x: rx - rw * 0.5, y: 0, width: rw, height: rh))
+    }
+    return c.makeImage()!
+}
+let innerTableScene = renderInnerTableCotecconsScene(width: 600, height: 800)
+let innerVisionQuad = TestQuad(
+    topLeft: CGPoint(x: 0.1087, y: 0.0689),
+    topRight: CGPoint(x: 0.9796, y: 0.0207),
+    bottomRight: CGPoint(x: 0.9350, y: 0.7881),
+    bottomLeft: CGPoint(x: 0.0932, y: 0.9950)
+)
+let refinedCoteccons = refineDetectedQuad(innerVisionQuad, in: innerTableScene)
+print(String(format: " 13. Full Coteccons margin+finger recovery: TL(%.3f,%.3f) TR(%.3f,%.3f) BR(%.3f,%.3f) BL(%.3f,%.3f)",
+             refinedCoteccons.topLeft.x, refinedCoteccons.topLeft.y,
+             refinedCoteccons.topRight.x, refinedCoteccons.topRight.y,
+             refinedCoteccons.bottomRight.x, refinedCoteccons.bottomRight.y,
+             refinedCoteccons.bottomLeft.x, refinedCoteccons.bottomLeft.y))
+check(refinedCoteccons.topLeft.x <= 0.02 && refinedCoteccons.topLeft.y <= 0.025 &&
+      refinedCoteccons.bottomLeft.x <= 0.02 && refinedCoteccons.bottomLeft.y >= 0.98 &&
+      refinedCoteccons.topRight.x >= 0.96 && refinedCoteccons.topRight.x <= 0.99 &&
+      refinedCoteccons.bottomRight.x >= 0.96 && refinedCoteccons.bottomRight.y >= 0.97,
+      "Failed to recover outer margins + occluded bottom-right corner: \(refinedCoteccons)")
+
+// 14 & 15. Light-grey desk & warm cream desk MUST NOT falsely expand!
+func renderFlatDeskScene(bg: [CGFloat], paper: [CGFloat]) -> CGImage {
+    let w = 480, h = 600
+    var b = [UInt8](repeating: 0, count: w * h * 4)
+    let c = CGContext(data: &b, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: sRGBSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    c.setFillColor(CGColor(colorSpace: sRGBSpace, components: bg)!)
+    c.fill(CGRect(x: 0, y: 0, width: w, height: h))
+    c.setFillColor(CGColor(colorSpace: sRGBSpace, components: paper)!)
+    c.fill(CGRect(x: CGFloat(w) * 0.15, y: CGFloat(h) * 0.15, width: CGFloat(w) * 0.70, height: CGFloat(h) * 0.70))
+    return c.makeImage()!
+}
+let boxQuad = TestQuad(topLeft: CGPoint(x: 0.15, y: 0.15), topRight: CGPoint(x: 0.85, y: 0.15), bottomRight: CGPoint(x: 0.85, y: 0.85), bottomLeft: CGPoint(x: 0.15, y: 0.85))
+let lightGreyScene = renderFlatDeskScene(bg: [196/255, 195/255, 193/255, 1], paper: [225/255, 224/255, 222/255, 1])
+let lightGreyOut = refineDetectedQuad(boxQuad, in: lightGreyScene)
+print(" 14. Light-grey desk preserved: \(lightGreyOut == boxQuad)")
+check(lightGreyOut == boxQuad, "False expansion onto light-grey desk: \(lightGreyOut)")
+
+let creamScene = renderFlatDeskScene(bg: [230/255, 214/255, 192/255, 1], paper: [225/255, 224/255, 222/255, 1])
+let creamOut = refineDetectedQuad(boxQuad, in: creamScene)
+print(" 15. Warm cream desk preserved: \(creamOut == boxQuad)")
+check(creamOut == boxQuad, "False expansion onto warm cream desk: \(creamOut)")
 
 if failed {
     exit(1)
 }
-print("ALL 12 APPLE COREIMAGE + OCCLUDED-CORNER ASSERTIONS PASSED!")
+print("ALL 15 APPLE COREIMAGE + MARGIN-RECOVERY + OCCLUDED-CORNER ASSERTIONS PASSED!")

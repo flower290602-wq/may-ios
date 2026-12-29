@@ -224,19 +224,244 @@ enum DocumentScannerService {
             ]
             let quad = DocumentQuad.ordered(from: raw)
             let aspect = CGFloat(cgImage.height) / max(1, CGFloat(cgImage.width))
-            let repaired = repairOccludedCorner(quad, in: cgImage)
+            let rawArea = quad.normalizedArea
+            guard quad.isStrictlyConvex, rawArea >= 0.14, rawArea <= 0.96 else {
+                return nil
+            }
+            let repaired = refineDetectedQuad(quad, in: cgImage)
             let area = repaired.normalizedArea
             guard repaired.isStrictlyConvex,
                   area >= 0.14,
-                  area <= 0.95,
-                  repaired.hasPlausibleAngles(minDegrees: 48, maxDegrees: 132, aspectRatio: aspect) else {
+                  area <= 0.998,
+                  repaired.hasPlausibleAngles(minDegrees: 44, maxDegrees: 136, aspectRatio: aspect) else {
                 return nil
             }
             return repaired
         }
     }
 
-    // MARK: - Pixel-Verified Finger-Occluded Corner Recovery
+    // MARK: - Pixel-Verified Outer-Paper Margin Expansion & Finger-Occluded Corner Recovery
+
+    /// Two-stage CamScanner-grade geometric + pixel refinement on any Vision-detected paper quad:
+    /// 1) `expandEdgesToOuterPaperBoundary` (2 passes): when Vision mistakenly locks onto an inner printed
+    ///    table border (e.g. a document box inside a white A4 margin) instead of the true outer paper edge,
+    ///    walks outward across continuous identical neutral paper to recover eaten-in margins — while strictly
+    ///    stopping on dark, colored, warm cream, or even slightly darker light-grey desks!
+    /// 2) `repairOccludedCorner`: recovers a single corner pulled sharply inward by fingers/hands holding
+    ///    the sheet (verified by outside-quad paper continuation so real 3D oblique shots stay untouched).
+    static func refineDetectedQuad(_ ordered: DocumentQuad, in cgImage: CGImage) -> DocumentQuad {
+        let aspect = CGFloat(cgImage.height) / max(1, CGFloat(cgImage.width))
+        let expanded = expandEdgesToOuterPaperBoundary(ordered, in: cgImage)
+        let repaired = repairOccludedCorner(expanded, in: cgImage)
+        if repaired.isStrictlyConvex && repaired.hasPlausibleAngles(minDegrees: 38, maxDegrees: 142, aspectRatio: aspect) {
+            return repaired
+        }
+        if expanded.isStrictlyConvex && expanded.hasPlausibleAngles(minDegrees: 38, maxDegrees: 142, aspectRatio: aspect) {
+            return expanded
+        }
+        return ordered
+    }
+
+    /// Walks outward from each detected edge to verify whether Apple Vision ate into the paper
+    /// (locked onto an inner printed table line). Only expands across strictly matching neutral paper
+    /// with tight brightness & tint continuity (never expands onto light-grey, cream, wood, or dark desks).
+    static func expandEdgesToOuterPaperBoundary(_ quad: DocumentQuad, in cgImage: CGImage) -> DocumentQuad {
+        let srcW = cgImage.width
+        let srcH = cgImage.height
+        guard srcW > 16, srcH > 16 else { return quad }
+
+        let maxDim = 240
+        let scale = min(1.0, Double(maxDim) / Double(max(srcW, srcH)))
+        let bw = max(16, Int(round(Double(srcW) * scale)))
+        let bh = max(16, Int(round(Double(srcH) * scale)))
+
+        var buf = [UInt8](repeating: 0, count: bw * bh * 4)
+        guard let ctx = CGContext(
+            data: &buf,
+            width: bw,
+            height: bh,
+            bitsPerComponent: 8,
+            bytesPerRow: bw * 4,
+            space: sRGBSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return quad
+        }
+        ctx.interpolationQuality = .medium
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: bw, height: bh))
+
+        struct Px {
+            let r: CGFloat
+            let g: CGFloat
+            let b: CGFloat
+            let luma: CGFloat
+            let relChroma: CGFloat
+        }
+
+        func samplePixel(_ norm: CGPoint) -> Px? {
+            guard norm.x >= 0.0, norm.x <= 1.0, norm.y >= 0.0, norm.y <= 1.0 else { return nil }
+            let x = min(bw - 1, max(0, Int(round(norm.x * CGFloat(bw - 1)))))
+            let y = min(bh - 1, max(0, Int(round(norm.y * CGFloat(bh - 1)))))
+            let i = (y * bw + x) * 4
+            let r = CGFloat(buf[i]) / 255.0
+            let g = CGFloat(buf[i + 1]) / 255.0
+            let b = CGFloat(buf[i + 2]) / 255.0
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            let maxC = max(r, max(g, b))
+            let minC = min(r, min(g, b))
+            let relChroma = (maxC - minC) / max(0.08, maxC)
+            return Px(r: r, g: g, b: b, luma: luma, relChroma: relChroma)
+        }
+
+        func matchesPaper(_ px: Px, refR: CGFloat, refG: CGFloat, refB: CGFloat, refLuma: CGFloat, maxDrop: CGFloat) -> Bool {
+            guard px.luma >= 0.30, px.relChroma <= 0.22 else { return false }
+            guard px.luma >= refLuma - maxDrop, px.luma <= refLuma + 0.20 else { return false }
+            let invPx = 1.0 / max(0.15, px.luma)
+            let invRef = 1.0 / max(0.15, refLuma)
+            let dr = abs(px.r * invPx - refR * invRef)
+            let dg = abs(px.g * invPx - refG * invRef)
+            let db = abs(px.b * invPx - refB * invRef)
+            return max(dr, max(dg, db)) <= 0.10
+        }
+
+        func median(_ values: [CGFloat]) -> CGFloat {
+            guard !values.isEmpty else { return 0 }
+            let s = values.sorted()
+            return s[s.count / 2]
+        }
+
+        var pts = quad.points
+        let aspect = CGFloat(srcH) / max(1, CGFloat(srcW))
+
+        for _ in 0..<2 {
+            let center = CGPoint(
+                x: (pts[0].x + pts[1].x + pts[2].x + pts[3].x) * 0.25,
+                y: (pts[0].y + pts[1].y + pts[2].y + pts[3].y) * 0.25
+            )
+
+            for e in 0..<4 {
+                let i0 = e
+                let i1 = (e + 1) % 4
+                let p0 = pts[i0]
+                let p1 = pts[i1]
+                let dx = p1.x - p0.x
+                let dy = p1.y - p0.y
+                let len = max(0.01, hypot(dx, dy))
+                var nx = -dy / len
+                var ny = dx / len
+                let mid = CGPoint(x: (p0.x + p1.x) * 0.5, y: (p0.y + p1.y) * 0.5)
+                if (mid.x - center.x) * nx + (mid.y - center.y) * ny < 0 {
+                    nx = -nx
+                    ny = -ny
+                }
+
+                var reaches: [CGFloat] = []
+                reaches.reserveCapacity(15)
+
+                for sIdx in 0..<15 {
+                    let t = 0.08 + CGFloat(sIdx) * (0.84 / 14.0)
+                    let bp = CGPoint(x: p0.x + dx * t, y: p0.y + dy * t)
+
+                    // Pick brightest neutral paper sample just inside the edge (skips thin printed text/table borders)
+                    var bestRef: Px? = nil
+                    for din in [CGFloat(0.025), CGFloat(0.045), CGFloat(0.065)] {
+                        let ip = CGPoint(x: bp.x - nx * din, y: bp.y - ny * din)
+                        if let px = samplePixel(ip), px.relChroma <= 0.22, px.luma >= 0.28 {
+                            if bestRef == nil || px.luma > bestRef!.luma {
+                                bestRef = px
+                            }
+                        }
+                    }
+                    guard let ref = bestRef else {
+                        reaches.append(0)
+                        continue
+                    }
+
+                    let baseLuma = ref.luma
+                    var curR = ref.r
+                    var curG = ref.g
+                    var curB = ref.b
+                    var curLuma = ref.luma
+                    var reach: CGFloat = 0
+                    var misses = 0
+
+                    for step in 1...15 { // up to 18% outward margin recovery
+                        let dist = CGFloat(step) * 0.012
+                        let cand = CGPoint(x: bp.x + nx * dist, y: bp.y + ny * dist)
+                        if cand.x <= 0.003 || cand.x >= 0.997 || cand.y <= 0.003 || cand.y >= 0.997 {
+                            if misses == 0 && (reach > 0 || step == 1) {
+                                reach = dist
+                            }
+                            break
+                        }
+                        let maxDrop: CGFloat = step <= 2 ? 0.065 : 0.075
+                        if let px = samplePixel(cand),
+                           matchesPaper(px, refR: curR, refG: curG, refB: curB, refLuma: curLuma, maxDrop: maxDrop),
+                           px.luma >= baseLuma - 0.12 {
+                            reach = dist
+                            misses = 0
+                            curR = 0.72 * curR + 0.28 * px.r
+                            curG = 0.72 * curG + 0.28 * px.g
+                            curB = 0.72 * curB + 0.28 * px.b
+                            curLuma = 0.72 * curLuma + 0.28 * px.luma
+                        } else {
+                            misses += 1
+                            if misses >= 2 { break }
+                        }
+                    }
+                    reaches.append(reach)
+                }
+
+                let medAll = median(reaches)
+                let head = Array(reaches.prefix(5))
+                let tail = Array(reaches.suffix(5))
+                let med0 = median(head)
+                let med1 = median(tail)
+                let wholeFrac = CGFloat(reaches.filter { $0 >= 0.020 }.count) / CGFloat(reaches.count)
+
+                var nextPts = pts
+                if medAll >= 0.022 && wholeFrac >= 0.60 {
+                    let s0 = med0 >= 0.020 ? max(medAll, med0) : medAll
+                    let s1 = med1 >= 0.020 ? max(medAll, med1) : medAll
+                    nextPts[i0] = CGPoint(
+                        x: min(0.998, max(0.002, p0.x + nx * s0)),
+                        y: min(0.998, max(0.002, p0.y + ny * s0))
+                    )
+                    nextPts[i1] = CGPoint(
+                        x: min(0.998, max(0.002, p1.x + nx * s1)),
+                        y: min(0.998, max(0.002, p1.y + ny * s1))
+                    )
+                } else {
+                    let headFrac = CGFloat(head.filter { $0 >= 0.024 }.count) / CGFloat(head.count)
+                    let tailFrac = CGFloat(tail.filter { $0 >= 0.024 }.count) / CGFloat(tail.count)
+                    if med0 >= 0.028 && headFrac >= 0.80 {
+                        nextPts[i0] = CGPoint(
+                            x: min(0.998, max(0.002, p0.x + nx * med0)),
+                            y: min(0.998, max(0.002, p0.y + ny * med0))
+                        )
+                    }
+                    if med1 >= 0.028 && tailFrac >= 0.80 {
+                        nextPts[i1] = CGPoint(
+                            x: min(0.998, max(0.002, p1.x + nx * med1)),
+                            y: min(0.998, max(0.002, p1.y + ny * med1))
+                        )
+                    }
+                }
+
+                let testQuad = DocumentQuad(
+                    topLeft: nextPts[0],
+                    topRight: nextPts[1],
+                    bottomRight: nextPts[2],
+                    bottomLeft: nextPts[3]
+                )
+                if testQuad.isStrictlyConvex && testQuad.hasPlausibleAngles(minDegrees: 38, maxDegrees: 142, aspectRatio: aspect) {
+                    pts = nextPts
+                }
+            }
+        }
+
+        return DocumentQuad(topLeft: pts[0], topRight: pts[1], bottomRight: pts[2], bottomLeft: pts[3])
+    }
 
     /// Detects and repairs a single paper corner pulled sharply inward by fingers/hands holding the sheet
     /// (e.g., when Apple `VNDetectDocumentSegmentationRequest` indents its silhouette mask around fingers).
@@ -260,11 +485,12 @@ enum DocumentScannerService {
             let b = (c + 1) % 4
 
             let maxOther = max(angles[o], max(angles[a], angles[b]))
-            // 1. Single-corner obtuse indentation signature (rejects symmetric 3D trapezoids immediately!)
-            guard angles[c] >= 100.0,
-                  angles[c] - maxOther >= 8.0,
-                  angles[a] < 91.0,
-                  angles[b] < 91.0,
+            // 1. Single-corner obtuse indentation signature (rejects symmetric 3D trapezoids immediately,
+            //    while still handling straight-edge occlusion where one neighbor stays near ~90-95°!)
+            guard angles[c] >= 98.5,
+                  angles[c] - maxOther >= 7.5,
+                  min(angles[a], angles[b]) < 86.0,
+                  max(angles[a], angles[b]) <= 97.0,
                   abs(angles[o] - 90.0) <= 14.0 else {
                 continue
             }
@@ -279,8 +505,8 @@ enum DocumentScannerService {
             guard distNew > distOld + 0.04 * diag else { continue }
 
             let pPara = CGPoint(
-                x: min(0.995, max(0.005, mPara.x)),
-                y: min(0.995, max(0.005, mPara.y / aspect))
+                x: min(0.998, max(0.002, mPara.x)),
+                y: min(0.998, max(0.002, mPara.y / aspect))
             )
 
             var repairedPts = pts
@@ -417,7 +643,7 @@ enum DocumentScannerService {
             }
         }
         let sortedBG = bgSamples.sorted()
-        let lBg: CGFloat = sortedBG.isEmpty ? (lPaper * 0.5) : sortedBG[sortedBG.count / 2]
+        let lBg: CGFloat = sortedBG.isEmpty ? (lPaper * 0.42) : sortedBG[sortedBG.count / 2]
 
         // C) Sample missing triangles (a, c, pNew) and (b, c, pNew)
         let hasClearContrast = (lPaper - lBg) >= 0.10
@@ -515,17 +741,21 @@ enum DocumentScannerService {
                     CGPoint(x: obs.bottomLeft.x, y: 1.0 - obs.bottomLeft.y)
                 ]
                 let ordered = DocumentQuad.ordered(from: rawTopLeftOrigin)
-                let quad = repairOccludedCorner(ordered, in: cgImage)
+                let rawArea = ordered.normalizedArea
+                guard ordered.isStrictlyConvex, rawArea >= 0.10, rawArea <= 0.98 else {
+                    return
+                }
+                let quad = refineDetectedQuad(ordered, in: cgImage)
                 let area = quad.normalizedArea
                 guard quad.isStrictlyConvex,
                       area >= 0.10,
-                      area <= 0.98,
+                      area <= 0.998,
                       quad.hasPlausibleAngles(minDegrees: 38, maxDegrees: 142, aspectRatio: aspect) else {
                     return
                 }
 
-                // Prefer clean interior paper sheets over accidental full-border hugs (>95% area).
-                let borderPenalty: CGFloat = area > 0.95 ? 0.72 : 1.0
+                // Prefer clean interior paper sheets over accidental full-border hugs (>96% raw area).
+                let borderPenalty: CGFloat = rawArea > 0.96 ? 0.72 : 1.0
                 let areaScore = min(1.0, area / 0.60)
                 let conf = CGFloat(obs.confidence)
                 let score = (conf * 0.58 + areaScore * 0.42 + sourceBonus) * borderPenalty
