@@ -383,68 +383,84 @@ enum DocumentScannerService {
                     var curB = ref.b
                     var curLuma = ref.luma
                     var reach: CGFloat = 0
-                    var misses = 0
 
-                    for step in 1...15 { // up to 18% outward margin recovery
-                        let dist = CGFloat(step) * 0.012
+                    // STRICT ZERO-MISS walk (0.008 step, max 12% margin):
+                    // Stops dead at any 3D sheet-edge drop shadow so it NEVER jumps onto a second sheet underneath
+                    // in a stack or onto a clipboard, while smoothly crossing flat white paper outside an inner printed line!
+                    for step in 1...15 {
+                        let dist = CGFloat(step) * 0.008
                         let cand = CGPoint(x: bp.x + nx * dist, y: bp.y + ny * dist)
                         if cand.x <= 0.003 || cand.x >= 0.997 || cand.y <= 0.003 || cand.y >= 0.997 {
-                            if misses == 0 && (reach > 0 || step == 1) {
+                            if reach > 0 || step == 1 {
                                 reach = dist
                             }
                             break
                         }
-                        let maxDrop: CGFloat = step <= 2 ? 0.065 : 0.075
+                        let maxDrop: CGFloat = step <= 2 ? 0.052 : 0.065
                         if let px = samplePixel(cand),
                            matchesPaper(px, refR: curR, refG: curG, refB: curB, refLuma: curLuma, maxDrop: maxDrop),
-                           px.luma >= baseLuma - 0.12 {
+                           px.luma >= baseLuma - 0.11 {
                             reach = dist
-                            misses = 0
                             curR = 0.72 * curR + 0.28 * px.r
                             curG = 0.72 * curG + 0.28 * px.g
                             curB = 0.72 * curB + 0.28 * px.b
                             curLuma = 0.72 * curLuma + 0.28 * px.luma
                         } else {
-                            misses += 1
-                            if misses >= 2 { break }
+                            break
                         }
                     }
                     reaches.append(reach)
                 }
 
                 let medAll = median(reaches)
-                let head = Array(reaches.prefix(5))
-                let tail = Array(reaches.suffix(5))
-                let med0 = median(head)
-                let med1 = median(tail)
-                let wholeFrac = CGFloat(reaches.filter { $0 >= 0.020 }.count) / CGFloat(reaches.count)
+                let wholeFrac = CGFloat(reaches.filter { $0 >= 0.016 }.count) / CGFloat(reaches.count)
 
                 var nextPts = pts
-                if medAll >= 0.022 && wholeFrac >= 0.60 {
-                    let s0 = med0 >= 0.020 ? max(medAll, med0) : medAll
-                    let s1 = med1 >= 0.020 ? max(medAll, med1) : medAll
+                if medAll >= 0.018 && wholeFrac >= 0.65 {
                     nextPts[i0] = CGPoint(
-                        x: min(0.998, max(0.002, p0.x + nx * s0)),
-                        y: min(0.998, max(0.002, p0.y + ny * s0))
+                        x: min(0.998, max(0.002, p0.x + nx * medAll)),
+                        y: min(0.998, max(0.002, p0.y + ny * medAll))
                     )
                     nextPts[i1] = CGPoint(
-                        x: min(0.998, max(0.002, p1.x + nx * s1)),
-                        y: min(0.998, max(0.002, p1.y + ny * s1))
+                        x: min(0.998, max(0.002, p1.x + nx * medAll)),
+                        y: min(0.998, max(0.002, p1.y + ny * medAll))
                     )
                 } else {
-                    let headFrac = CGFloat(head.filter { $0 >= 0.024 }.count) / CGFloat(head.count)
-                    let tailFrac = CGFloat(tail.filter { $0 >= 0.024 }.count) / CGFloat(tail.count)
-                    if med0 >= 0.028 && headFrac >= 0.80 {
-                        nextPts[i0] = CGPoint(
-                            x: min(0.998, max(0.002, p0.x + nx * med0)),
-                            y: min(0.998, max(0.002, p0.y + ny * med0))
-                        )
+                    // Bounded corner leveling: if one endpoint dipped onto an inner printed header box while the
+                    // other endpoint sits on the real outer edge, lift ONLY up to level with the clean endpoint
+                    // (minus 1% safety buffer so top clipboards/cables are NEVER pulled in!).
+                    let head = Array(reaches.prefix(4))
+                    let tail = Array(reaches.suffix(4))
+                    let axisN: CGPoint
+                    switch e {
+                    case 0: axisN = CGPoint(x: 0, y: -1)
+                    case 1: axisN = CGPoint(x: 1, y: 0)
+                    case 2: axisN = CGPoint(x: 0, y: 1)
+                    default: axisN = CGPoint(x: -1, y: 0)
                     }
-                    if med1 >= 0.028 && tailFrac >= 0.80 {
-                        nextPts[i1] = CGPoint(
-                            x: min(0.998, max(0.002, p1.x + nx * med1)),
-                            y: min(0.998, max(0.002, p1.y + ny * med1))
-                        )
+                    let dip0 = (p1.x - p0.x) * axisN.x + (p1.y - p0.y) * axisN.y
+                    let dip1 = (p0.x - p1.x) * axisN.x + (p0.y - p1.y) * axisN.y
+                    let headMed = median(head)
+                    let tailMed = median(tail)
+                    let headFrac = CGFloat(head.filter { $0 >= 0.016 }.count) / CGFloat(head.count)
+                    let tailFrac = CGFloat(tail.filter { $0 >= 0.016 }.count) / CGFloat(tail.count)
+
+                    if dip0 >= 0.025 && headMed >= 0.020 && headFrac >= 0.75 {
+                        let lift = min(headMed, max(0, dip0 - 0.010))
+                        if lift >= 0.015 {
+                            nextPts[i0] = CGPoint(
+                                x: min(0.998, max(0.002, p0.x + axisN.x * lift)),
+                                y: min(0.998, max(0.002, p0.y + axisN.y * lift))
+                            )
+                        }
+                    } else if dip1 >= 0.025 && tailMed >= 0.020 && tailFrac >= 0.75 {
+                        let lift = min(tailMed, max(0, dip1 - 0.010))
+                        if lift >= 0.015 {
+                            nextPts[i1] = CGPoint(
+                                x: min(0.998, max(0.002, p1.x + axisN.x * lift)),
+                                y: min(0.998, max(0.002, p1.y + axisN.y * lift))
+                            )
+                        }
                     }
                 }
 

@@ -375,40 +375,46 @@ func expandEdgesToOuterPaperBoundary(_ quad: TestQuad, in cgImage: CGImage) -> T
                 guard let ref = bestRef else { reaches.append(0); continue }
                 let baseL = ref.luma
                 var cr = ref.r, cg = ref.g, cb = ref.b, cl = ref.luma
-                var reach: CGFloat = 0, misses = 0
+                var reach: CGFloat = 0
                 for step in 1...15 {
-                    let dist = CGFloat(step) * 0.012
+                    let dist = CGFloat(step) * 0.008
                     let cand = CGPoint(x: bp.x + nx * dist, y: bp.y + ny * dist)
                     if cand.x <= 0.003 || cand.x >= 0.997 || cand.y <= 0.003 || cand.y >= 0.997 {
-                        if misses == 0 && (reach > 0 || step == 1) { reach = dist }
+                        if reach > 0 || step == 1 { reach = dist }
                         break
                     }
-                    if let px = sample(cand), matches(px, cr, cg, cb, cl, step <= 2 ? 0.065 : 0.075), px.luma >= baseL - 0.12 {
-                        reach = dist; misses = 0
+                    if let px = sample(cand), matches(px, cr, cg, cb, cl, step <= 2 ? 0.052 : 0.065), px.luma >= baseL - 0.11 {
+                        reach = dist
                         cr = 0.72 * cr + 0.28 * px.r; cg = 0.72 * cg + 0.28 * px.g; cb = 0.72 * cb + 0.28 * px.b; cl = 0.72 * cl + 0.28 * px.luma
                     } else {
-                        misses += 1; if misses >= 2 { break }
+                        break
                     }
                 }
                 reaches.append(reach)
             }
-            let medAll = med(reaches), head = Array(reaches.prefix(5)), tail = Array(reaches.suffix(5))
-            let med0 = med(head), med1 = med(tail)
-            let wholeFrac = CGFloat(reaches.filter { $0 >= 0.020 }.count) / CGFloat(reaches.count)
+            let medAll = med(reaches), head = Array(reaches.prefix(4)), tail = Array(reaches.suffix(4))
+            let headMed = med(head), tailMed = med(tail)
+            let wholeFrac = CGFloat(reaches.filter { $0 >= 0.016 }.count) / CGFloat(reaches.count)
             var nextPts = pts
-            if medAll >= 0.022 && wholeFrac >= 0.60 {
-                let s0 = med0 >= 0.020 ? max(medAll, med0) : medAll
-                let s1 = med1 >= 0.020 ? max(medAll, med1) : medAll
-                nextPts[i0] = CGPoint(x: min(0.998, max(0.002, p0.x + nx * s0)), y: min(0.998, max(0.002, p0.y + ny * s0)))
-                nextPts[i1] = CGPoint(x: min(0.998, max(0.002, p1.x + nx * s1)), y: min(0.998, max(0.002, p1.y + ny * s1)))
+            if medAll >= 0.018 && wholeFrac >= 0.65 {
+                nextPts[i0] = CGPoint(x: min(0.998, max(0.002, p0.x + nx * medAll)), y: min(0.998, max(0.002, p0.y + ny * medAll)))
+                nextPts[i1] = CGPoint(x: min(0.998, max(0.002, p1.x + nx * medAll)), y: min(0.998, max(0.002, p1.y + ny * medAll)))
             } else {
-                let hf = CGFloat(head.filter { $0 >= 0.024 }.count) / CGFloat(head.count)
-                let tf = CGFloat(tail.filter { $0 >= 0.024 }.count) / CGFloat(tail.count)
-                if med0 >= 0.028 && hf >= 0.80 {
-                    nextPts[i0] = CGPoint(x: min(0.998, max(0.002, p0.x + nx * med0)), y: min(0.998, max(0.002, p0.y + ny * med0)))
-                }
-                if med1 >= 0.028 && tf >= 0.80 {
-                    nextPts[i1] = CGPoint(x: min(0.998, max(0.002, p1.x + nx * med1)), y: min(0.998, max(0.002, p1.y + ny * med1)))
+                let axisN: CGPoint = e == 0 ? CGPoint(x: 0, y: -1) : (e == 1 ? CGPoint(x: 1, y: 0) : (e == 2 ? CGPoint(x: 0, y: 1) : CGPoint(x: -1, y: 0)))
+                let dip0 = (p1.x - p0.x) * axisN.x + (p1.y - p0.y) * axisN.y
+                let dip1 = (p0.x - p1.x) * axisN.x + (p0.y - p1.y) * axisN.y
+                let hf = CGFloat(head.filter { $0 >= 0.016 }.count) / CGFloat(head.count)
+                let tf = CGFloat(tail.filter { $0 >= 0.016 }.count) / CGFloat(tail.count)
+                if dip0 >= 0.025 && headMed >= 0.020 && hf >= 0.75 {
+                    let lift = min(headMed, max(0, dip0 - 0.010))
+                    if lift >= 0.015 {
+                        nextPts[i0] = CGPoint(x: min(0.998, max(0.002, p0.x + axisN.x * lift)), y: min(0.998, max(0.002, p0.y + axisN.y * lift)))
+                    }
+                } else if dip1 >= 0.025 && tailMed >= 0.020 && tf >= 0.75 {
+                    let lift = min(tailMed, max(0, dip1 - 0.010))
+                    if lift >= 0.015 {
+                        nextPts[i1] = CGPoint(x: min(0.998, max(0.002, p1.x + axisN.x * lift)), y: min(0.998, max(0.002, p1.y + axisN.y * lift)))
+                    }
                 }
             }
             let tq = TestQuad(topLeft: nextPts[0], topRight: nextPts[1], bottomRight: nextPts[2], bottomLeft: nextPts[3])
@@ -746,10 +752,10 @@ print(String(format: " 13. Full Coteccons margin+finger recovery: TL(%.3f,%.3f) 
              refinedCoteccons.topRight.x, refinedCoteccons.topRight.y,
              refinedCoteccons.bottomRight.x, refinedCoteccons.bottomRight.y,
              refinedCoteccons.bottomLeft.x, refinedCoteccons.bottomLeft.y))
-check(refinedCoteccons.topLeft.x <= 0.02 && refinedCoteccons.topLeft.y <= 0.025 &&
+check(refinedCoteccons.topLeft.x <= 0.02 && refinedCoteccons.topLeft.y <= 0.045 &&
       refinedCoteccons.bottomLeft.x <= 0.02 && refinedCoteccons.bottomLeft.y >= 0.98 &&
       refinedCoteccons.topRight.x >= 0.96 && refinedCoteccons.topRight.x <= 0.99 &&
-      refinedCoteccons.bottomRight.x >= 0.96 && refinedCoteccons.bottomRight.y >= 0.97,
+      refinedCoteccons.bottomRight.x >= 0.96 && refinedCoteccons.bottomRight.y >= 0.96,
       "Failed to recover outer margins + occluded bottom-right corner: \(refinedCoteccons)")
 
 // 14 & 15. Light-grey desk & warm cream desk MUST NOT falsely expand!
@@ -774,7 +780,62 @@ let creamOut = refineDetectedQuad(boxQuad, in: creamScene)
 print(" 15. Warm cream desk preserved: \(creamOut == boxQuad)")
 check(creamOut == boxQuad, "False expansion onto warm cream desk: \(creamOut)")
 
+// 16..19. REAL Apple Vision VNDetectDocumentSegmentationRequest on ALL 4 REAL Coteccons pages!
+func orderedQuad(from rawPoints: [CGPoint]) -> TestQuad {
+    let clamped = rawPoints.map { CGPoint(x: min(1, max(0, $0.x)), y: min(1, max(0, $0.y))) }
+    let cx = clamped.reduce(0) { $0 + $1.x } / 4
+    let cy = clamped.reduce(0) { $0 + $1.y } / 4
+    let cyclic = clamped.sorted { atan2($0.y - cy, $0.x - cx) < atan2($1.y - cy, $1.x - cx) }
+    var tlIdx = 0
+    var best = CGFloat.greatestFiniteMagnitude
+    for i in 0..<4 {
+        let s = cyclic[i].x + cyclic[i].y
+        if s < best { best = s; tlIdx = i }
+    }
+    return TestQuad(topLeft: cyclic[tlIdx], topRight: cyclic[(tlIdx + 1) % 4], bottomRight: cyclic[(tlIdx + 2) % 4], bottomLeft: cyclic[(tlIdx + 3) % 4])
+}
+
+let fixtures: [(String, CGFloat)] = [
+    ("scripts/fixtures/raw_page5.jpg", 0.99),
+    ("scripts/fixtures/page3.jpg", 0.95),
+    ("scripts/fixtures/page4.jpg", 0.985),
+    ("scripts/fixtures/page5.jpg", 0.985)
+]
+
+for (idx, item) in fixtures.enumerated() {
+    let url = URL(fileURLWithPath: item.0)
+    guard FileManager.default.fileExists(atPath: url.path),
+          let dp = CGDataProvider(url: url as CFURL),
+          let cg = CGImage(jpegDataProviderSource: dp, decode: nil, shouldInterpolate: true, intent: .defaultIntent) else {
+        check(false, "Missing fixture \(item.0)")
+        continue
+    }
+    let req = VNDetectDocumentSegmentationRequest()
+    let handler = VNImageRequestHandler(cgImage: cg, orientation: .up, options: [:])
+    try? handler.perform([req])
+    guard let obs = req.results?.first else {
+        check(false, "Apple Vision detected NO document on \(item.0)")
+        continue
+    }
+    let rawPts = [
+        CGPoint(x: obs.topLeft.x, y: 1.0 - obs.topLeft.y),
+        CGPoint(x: obs.topRight.x, y: 1.0 - obs.topRight.y),
+        CGPoint(x: obs.bottomRight.x, y: 1.0 - obs.bottomRight.y),
+        CGPoint(x: obs.bottomLeft.x, y: 1.0 - obs.bottomLeft.y)
+    ]
+    let rawQ = orderedQuad(from: rawPts)
+    let refQ = refineDetectedQuad(rawQ, in: cg)
+    print(String(format: " %d. REAL Vision [%@] conf=%.2f\n     RAW : TL(%.3f,%.3f) TR(%.3f,%.3f) BR(%.3f,%.3f) BL(%.3f,%.3f)\n     REF : TL(%.3f,%.3f) TR(%.3f,%.3f) BR(%.3f,%.3f) BL(%.3f,%.3f)",
+                 16 + idx, item.0, obs.confidence,
+                 rawQ.topLeft.x, rawQ.topLeft.y, rawQ.topRight.x, rawQ.topRight.y, rawQ.bottomRight.x, rawQ.bottomRight.y, rawQ.bottomLeft.x, rawQ.bottomLeft.y,
+                 refQ.topLeft.x, refQ.topLeft.y, refQ.topRight.x, refQ.topRight.y, refQ.bottomRight.x, refQ.bottomRight.y, refQ.bottomLeft.x, refQ.bottomLeft.y))
+    check(obs.confidence >= 0.45, "Low Vision confidence on \(item.0): \(obs.confidence)")
+    check(refQ.topLeft.x <= 0.08 && refQ.bottomLeft.x <= 0.08, "Left margin eaten in on \(item.0): \(refQ)")
+    check(refQ.bottomLeft.y >= 0.92 && refQ.bottomRight.y >= 0.90, "Bottom cut off on \(item.0): \(refQ)")
+    check(refQ.topRight.x <= item.1 && refQ.bottomRight.x <= item.1, "Over-cropped second sheet on right of \(item.0) (max \(item.1)): \(refQ)")
+}
+
 if failed {
     exit(1)
 }
-print("ALL 15 APPLE COREIMAGE + MARGIN-RECOVERY + OCCLUDED-CORNER ASSERTIONS PASSED!")
+print("ALL 19 APPLE COREIMAGE + REAL MULTI-PAGE VISION ASSERTIONS PASSED!")

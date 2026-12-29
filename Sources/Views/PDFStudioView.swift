@@ -1216,42 +1216,47 @@ struct PDFStudioView: View {
     private func appendScannedImages(_ images: [UIImage], fromCameraScanner: Bool) {
         guard !images.isEmpty else { return }
         isProcessing = true
-        processingText = "Đang tăng cường tài liệu…"
+        let total = images.count
+        processingText = fromCameraScanner
+            ? "Đang tăng cường \(total) trang…"
+            : (total > 1 ? "Đang tự căn giấy & xóa nền 1 / \(total)…" : "Đang tự căn giấy & xóa nền…")
 
-        // Never blind-crop imported photos behind the user's back (prevents cutting off edges blocked by fingers!).
-        // Instead, apply clean CamScanner "Tăng cường" filter and open the 4-corner adjuster first for single photos.
         let defaultFilter: ScanFilterMode = .magicColor
-        let wasEmpty = pages.isEmpty
         Task {
-            let built: [ScanPageItem] = await Task.detached(priority: .userInitiated) {
-                images.map { img in
+            var built: [ScanPageItem] = []
+            built.reserveCapacity(total)
+
+            for (idx, img) in images.enumerated() {
+                if !fromCameraScanner && total > 1 {
+                    processingText = "Đang tự căn giấy & xóa nền \(idx + 1) / \(total)…"
+                }
+                let item: ScanPageItem = await Task.detached(priority: .userInitiated) {
                     let normalized = DocumentScannerService.normalizeUpright(img, maxEdge: 2200)
-                    let preview = DocumentScannerService.processPage(normalized, filter: defaultFilter, quarterTurns: 0)
+                    let detectedQuad: DocumentQuad
+                    if fromCameraScanner {
+                        detectedQuad = .fullImage
+                    } else {
+                        detectedQuad = DocumentScannerService.detectDocumentQuad(in: normalized) ?? .fullImage
+                    }
+                    let warped = DocumentScannerService.warpDocument(normalized, quad: detectedQuad)
+                    let preview = DocumentScannerService.processPage(warped, filter: defaultFilter, quarterTurns: 0)
                     return ScanPageItem(
                         rawImage: normalized,
-                        cropQuad: .fullImage,
+                        cropQuad: detectedQuad,
                         alreadyCameraScanned: fromCameraScanner,
                         filter: defaultFilter,
                         quarterTurns: 0,
                         preview: preview
                     )
-                }
-            }.value
+                }.value
+                built.append(item)
+            }
 
             let insertStart = pages.count
             pages.append(contentsOf: built)
             selectedIndex = min(pages.count - 1, insertStart)
             isProcessing = false
             processingText = ""
-
-            // Exact CamScanner workflow: when importing a single photo, immediately show the 4-corner cropper
-            // with auto-detected corners + 2.4x loupe so user can verify/nudge in 1 second before finishing!
-            if !fromCameraScanner && wasEmpty && built.count == 1 {
-                try? await Task.sleep(nanoseconds: 240_000_000)
-                if activeFullScreen == nil, pages.count == 1 {
-                    openCornerAdjusterForCurrentPage()
-                }
-            }
         }
     }
 
