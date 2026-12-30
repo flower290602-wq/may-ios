@@ -24,9 +24,9 @@ on:
         required: false
         default: false
       runner:
-        description: 'macOS runner (macos-14 hoặc macos-15)'
+        description: 'macOS runner (macos-latest hoặc macos-15)'
         required: false
-        default: 'macos-14'
+        default: 'macos-latest'
 
 permissions:
   contents: write
@@ -34,7 +34,7 @@ permissions:
 jobs:
   build-ipa:
     name: Build May-iOS.ipa on macOS
-    runs-on: ${{ github.event.inputs.runner || 'macos-14' }}
+    runs-on: ${{ github.event.inputs.runner || 'macos-latest' }}
 
     steps:
       - name: Checkout source
