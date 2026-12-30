@@ -58,8 +58,20 @@ struct QueueView: View {
                             }
                         }
 
+                        if !waiting.isEmpty, let thermalText = store.thermalBannerText {
+                            Section {
+                                HStack(spacing: 10) {
+                                    Image(systemName: store.isThermalPaused ? "thermometer.high" : (store.thermalState == .serious ? "thermometer.medium" : "battery.25"))
+                                        .foregroundColor(store.isThermalPaused ? MayTheme.danger : .orange)
+                                    Text(thermalText)
+                                        .font(.caption.weight(.medium))
+                                        .foregroundColor(.primary)
+                                }
+                            }
+                        }
+
                         if !waiting.isEmpty {
-                            Section("Đang chờ (\(waiting.count))") {
+                            Section {
                                 ForEach(waiting) { job in
                                     Button {
                                         selectedPendingJob = job
@@ -81,6 +93,10 @@ struct QueueView: View {
                                         }
                                     }
                                 }
+                            } header: {
+                                Text("Đang chờ (\(waiting.count))")
+                            } footer: {
+                                Text("Tự động đẩy ngầm lên Drive cả khi khóa màn hình.")
                             }
                         }
 

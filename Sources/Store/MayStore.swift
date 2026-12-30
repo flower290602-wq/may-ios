@@ -4,6 +4,23 @@ import Network
 import SwiftUI
 import UIKit
 
+private final class NotificationObserverBag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tokens: [NSObjectProtocol] = []
+
+    func add(_ token: NSObjectProtocol) {
+        lock.lock()
+        tokens.append(token)
+        lock.unlock()
+    }
+
+    deinit {
+        for token in tokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+}
+
 @MainActor
 final class MayStore: ObservableObject {
     @Published var config: AppConfig
@@ -25,6 +42,10 @@ final class MayStore: ObservableObject {
     @Published var showCamera: Bool = false
     @Published var isRefreshingDrives: Bool = false
     @Published var provisioningInfo: ProvisioningInfo? = nil
+    @Published private(set) var thermalState: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState
+    @Published private(set) var isLowPowerMode: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled
+
+    private let systemObserverBag = NotificationObserverBag()
 
     private var cameraImportQueue: [(PickedMediaFile, String)] = []
     private var isDrainingCameraQueue = false
@@ -104,12 +125,76 @@ final class MayStore: ObservableObject {
         }
 
         startNetworkMonitoring()
+        startSystemStateMonitoring()
         Task {
             await refreshProvisioningStatus()
             await refreshSignedInCache()
             await resumeGoogle()
             pump()
         }
+    }
+
+    var isThermalPaused: Bool {
+        thermalState == .critical
+    }
+
+    var isThermalThrottled: Bool {
+        thermalState == .serious || isLowPowerMode
+    }
+
+    var uploadChunkSize: Int64 {
+        isThermalThrottled ? GoogleDriveService.thermalChunkSize : GoogleDriveService.resumableChunkSize
+    }
+
+    var thermalBannerText: String? {
+        switch thermalState {
+        case .critical:
+            return "Máy quá nóng · tạm nghỉ tải lên chờ nguội"
+        case .serious:
+            return "Máy đang nóng · tự hạ còn 1 luồng để bảo vệ pin"
+        default:
+            return isLowPowerMode ? "Tiết kiệm pin · tự hạ còn 1 luồng tải lên" : nil
+        }
+    }
+
+    private func startSystemStateMonitoring() {
+        let nc = NotificationCenter.default
+        let tObs = nc.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let next = ProcessInfo.processInfo.thermalState
+                guard next != self.thermalState else { return }
+                let wasPaused = self.isThermalPaused
+                self.thermalState = next
+                if next == .critical && !self.pendingJobs.isEmpty {
+                    self.notify("Máy quá nóng — tạm dừng tải lên chờ hạ nhiệt.")
+                } else if wasPaused && !self.isThermalPaused {
+                    self.notify("Máy đã hạ nhiệt — tiếp tục đẩy lên Drive.")
+                    self.pump()
+                } else if next == .nominal || next == .fair {
+                    self.pump()
+                }
+            }
+        }
+        let pObs = nc.addObserver(
+            forName: .NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+                if !self.isLowPowerMode {
+                    self.pump()
+                }
+            }
+        }
+        systemObserverBag.add(tObs)
+        systemObserverBag.add(pObs)
     }
 
     func refreshProvisioningStatus() async {
@@ -1116,9 +1201,20 @@ final class MayStore: ObservableObject {
     }
 
     func pump() {
-        guard !paused, isOnline, hasAnySignedInDrive else { return }
+        guard !paused, !isThermalPaused, isOnline, hasAnySignedInDrive else { return }
         let clientID = effectiveClientID
         guard !clientID.isEmpty else { return }
+
+        // Thermal / Low Power hardware protection: drop to 1 single upload lane total so the SoC/modem cools down.
+        if isThermalThrottled {
+            guard activeUploadJobIds.isEmpty else { return }
+            if let nextAny = jobs.reversed().first(where: {
+                !$0.isUploaded && $0.error.isEmpty && !activeUploadJobIds.contains($0.id)
+            }) {
+                launchUploadLane(job: nextAny, isVideoLane: nextAny.isVideo, clientID: clientID)
+            }
+            return
+        }
 
         // Lane 1 (Video): max 1 large video uploading at once so it gets full upload pipe without saturating TCP.
         if activeVideoJobId == nil,
@@ -1336,6 +1432,7 @@ final class MayStore: ObservableObject {
 
             let currentJobId = job.id
             let jobSnapshot = job
+            let currentChunkSize = uploadChunkSize
             let receipt: DriveUploadReceipt
             do {
                 receipt = try await drive.sendImage(
@@ -1343,6 +1440,7 @@ final class MayStore: ObservableObject {
                     clientID: clientID,
                     job: jobSnapshot,
                     fileURL: uploadFileURL,
+                    chunkSize: currentChunkSize,
                     onRemoteAllocated: { [weak self] remoteId, remoteFolder in
                         await MainActor.run {
                             guard let self, let idx = self.jobs.firstIndex(where: { $0.id == currentJobId }) else { return }

@@ -116,7 +116,8 @@ actor GoogleDriveService {
     private let apiBase = "https://www.googleapis.com/drive/v3"
     private let uploadBase = "https://www.googleapis.com/upload/drive/v3/files"
     private let fileFields = "id,size,sha256Checksum,parents,trashed"
-    private static let resumableChunkSize: Int64 = 16 * 1024 * 1024 // 16 MB (exact multiple of 256 KiB)
+    static let resumableChunkSize: Int64 = 16 * 1024 * 1024 // 16 MB (exact multiple of 256 KiB)
+    static let thermalChunkSize: Int64 = 8 * 1024 * 1024 // 8 MB when device is hot or in Low Power Mode
 
     private let session: URLSession
     private let uploadSession: URLSession
@@ -316,14 +317,29 @@ actor GoogleDriveService {
         url: URL,
         mimeType: String,
         fileURL: URL,
+        jobId: String,
         onProgress: (@Sendable (Int64, Int64) -> Void)?
     ) async throws -> (Data, HTTPURLResponse) {
         do {
             let grant = try await freshGrant(for: account, clientID: clientID)
-            return try await googleUploadFile(grant: grant, url: url, mimeType: mimeType, fileURL: fileURL, onProgress: onProgress)
+            return try await googleUploadFile(
+                grant: grant,
+                url: url,
+                mimeType: mimeType,
+                fileURL: fileURL,
+                jobId: jobId,
+                onProgress: onProgress
+            )
         } catch let err as MayError where err.code == .auth && account.remembered {
             let grant = try await renew(accountId: account.id, clientID: clientID)
-            return try await googleUploadFile(grant: grant, url: url, mimeType: mimeType, fileURL: fileURL, onProgress: onProgress)
+            return try await googleUploadFile(
+                grant: grant,
+                url: url,
+                mimeType: mimeType,
+                fileURL: fileURL,
+                jobId: jobId,
+                onProgress: onProgress
+            )
         }
     }
 
@@ -364,6 +380,7 @@ actor GoogleDriveService {
         url: URL,
         mimeType: String,
         fileURL: URL,
+        jobId: String,
         onProgress: (@Sendable (Int64, Int64) -> Void)?
     ) async throws -> (Data, HTTPURLResponse) {
         var request = URLRequest(url: url)
@@ -372,19 +389,22 @@ actor GoogleDriveService {
         request.setValue("Bearer \(grant.token)", forHTTPHeaderField: "Authorization")
         request.setValue(mimeType, forHTTPHeaderField: "Content-Type")
 
-        let delegate = UploadProgressDelegate(onProgress: onProgress)
-        let (data, response): (Data, URLResponse)
+        let (data, http): (Data, HTTPURLResponse)
         do {
-            (data, response) = try await uploadSession.upload(for: request, fromFile: fileURL, delegate: delegate)
+            (data, http) = try await BackgroundUploadCoordinator.shared.uploadWholeFile(
+                request: request,
+                fileURL: fileURL,
+                taskDescription: jobId,
+                onProgress: onProgress
+            )
         } catch is CancellationError {
             throw CancellationError()
+        } catch let err as MayError {
+            throw err
         } catch {
             throw MayError(.drive)
         }
 
-        guard let http = response as? HTTPURLResponse else {
-            throw MayError(.drive)
-        }
         try handleHTTPStatus(http.statusCode, data: data, grant: grant)
         return (data, http)
     }
@@ -593,25 +613,21 @@ actor GoogleDriveService {
         return Int64(tail)
     }
 
-    nonisolated private static func readFileChunk(url: URL, offset: Int64, length: Int) throws -> Data {
-        try autoreleasepool {
-            let handle = try FileHandle(forReadingFrom: url)
-            defer { try? handle.close() }
-            try handle.seek(toOffset: UInt64(offset))
-            return try handle.read(upToCount: length) ?? Data()
-        }
-    }
-
     private func uploadFileInChunks(
         account: DriveAccount,
         clientID: String,
         uploadURL: URL,
         mimeType: String,
         fileURL: URL,
+        jobId: String,
         totalSize: Int64,
         startOffset: Int64,
+        chunkSize: Int64,
         onProgress: (@Sendable (Int64, Int64) -> Void)?
     ) async throws -> DriveFileMetadata {
+        // Google Drive resumable chunks must be exact multiples of 256 KiB (except final chunk).
+        let granularity: Int64 = 256 * 1024
+        let effectiveChunk = max(granularity, (chunkSize / granularity) * granularity)
         var offset = startOffset
         var transientRetries = 0
         onProgress?(offset, totalSize)
@@ -619,18 +635,9 @@ actor GoogleDriveService {
         while offset < totalSize {
             try Task.checkCancellation()
             let remaining = totalSize - offset
-            let chunkLen = Int(min(Self.resumableChunkSize, remaining))
+            let chunkLen = Int(min(effectiveChunk, remaining))
             let chunkOffset = offset
-
-            let chunkData: Data = try await Task.detached(priority: .userInitiated) {
-                try Self.readFileChunk(url: fileURL, offset: chunkOffset, length: chunkLen)
-            }.value
-
-            guard !chunkData.isEmpty else {
-                throw MayError(.file, "Không đọc được dữ liệu video trên máy.")
-            }
-
-            let chunkEnd = chunkOffset + Int64(chunkData.count) - 1
+            let chunkEnd = chunkOffset + Int64(chunkLen) - 1
             let grant = try await freshGrant(for: account, clientID: clientID)
 
             var req = URLRequest(url: uploadURL)
@@ -640,17 +647,24 @@ actor GoogleDriveService {
             req.setValue(mimeType, forHTTPHeaderField: "Content-Type")
             req.setValue("bytes \(chunkOffset)-\(chunkEnd)/\(totalSize)", forHTTPHeaderField: "Content-Range")
 
-            let delegate = UploadProgressDelegate { sent, _ in
-                let totalSent = min(totalSize, chunkOffset + sent)
-                onProgress?(totalSent, totalSize)
-            }
-
             let data: Data
-            let response: URLResponse
+            let http: HTTPURLResponse
             do {
-                (data, response) = try await uploadSession.upload(for: req, from: chunkData, delegate: delegate)
+                (data, http) = try await BackgroundUploadCoordinator.shared.uploadChunkSlice(
+                    request: req,
+                    sourceFileURL: fileURL,
+                    offset: chunkOffset,
+                    length: chunkLen,
+                    taskDescription: "\(jobId)#\(chunkOffset)",
+                    onProgress: { sent, _ in
+                        let totalSent = min(totalSize, chunkOffset + sent)
+                        onProgress?(totalSent, totalSize)
+                    }
+                )
             } catch is CancellationError {
                 throw CancellationError()
+            } catch let err as MayError where err.code == .file {
+                throw err
             } catch {
                 transientRetries += 1
                 guard transientRetries <= 3 else {
@@ -675,10 +689,6 @@ actor GoogleDriveService {
                     }
                 }
                 continue
-            }
-
-            guard let http = response as? HTTPURLResponse else {
-                throw MayError(.drive)
             }
 
             if http.statusCode == 308 {
@@ -763,6 +773,7 @@ actor GoogleDriveService {
         clientID: String,
         job: PhotoJob,
         fileURL: URL,
+        chunkSize: Int64 = GoogleDriveService.resumableChunkSize,
         onRemoteAllocated: @Sendable (String, String) async -> Void,
         onUploadSessionChanged: @Sendable (String?) async -> Void = { _ in },
         onProgress: (@Sendable (Int64, Int64) -> Void)? = nil
@@ -863,7 +874,8 @@ actor GoogleDriveService {
             }
             uploadURL = freshURL
             resumeOffset = 0
-            if totalSize > Self.resumableChunkSize {
+            // Save resumable session URL for any file > 4 MB so background wakes / screen locks always resume via HTTP 308!
+            if totalSize > 4 * 1024 * 1024 {
                 await onUploadSessionChanged(freshURL.absoluteString)
             }
         }
@@ -874,16 +886,17 @@ actor GoogleDriveService {
             throw MayError(.drive)
         }
 
-        // 3. Fast single-shot PUT for files <= 16 MB; resilient 16 MB chunked resume for large videos!
+        // 3. Single-shot background PUT for files <= chunkSize; resilient background chunked resume for large videos!
         let uploaded: DriveFileMetadata
         do {
-            if totalSize <= Self.resumableChunkSize && resumeOffset == 0 {
+            if totalSize <= chunkSize && resumeOffset == 0 {
                 let (resultData, _) = try await callDriveUploadFile(
                     account: account,
                     clientID: clientID,
                     url: finalUploadURL,
                     mimeType: job.type,
                     fileURL: fileURL,
+                    jobId: job.id,
                     onProgress: onProgress
                 )
                 uploaded = try JSONDecoder().decode(DriveFileMetadata.self, from: resultData)
@@ -894,8 +907,10 @@ actor GoogleDriveService {
                     uploadURL: finalUploadURL,
                     mimeType: job.type,
                     fileURL: fileURL,
+                    jobId: job.id,
                     totalSize: totalSize,
                     startOffset: resumeOffset,
+                    chunkSize: chunkSize,
                     onProgress: onProgress
                 )
             }

@@ -2,8 +2,30 @@ import Combine
 import SwiftUI
 import UIKit
 
+final class MayAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        BackgroundUploadCoordinator.shared.activateAndPruneIfIdle()
+        return true
+    }
+
+    func application(
+        _ application: UIApplication,
+        handleEventsForBackgroundURLSession identifier: String,
+        completionHandler: @escaping () -> Void
+    ) {
+        BackgroundUploadCoordinator.shared.registerBackgroundCompletion(
+            identifier: identifier,
+            handler: completionHandler
+        )
+    }
+}
+
 @main
 struct MayApp: App {
+    @UIApplicationDelegateAdaptor(MayAppDelegate.self) private var appDelegate
     @StateObject private var store = MayStore()
     @Environment(\.scenePhase) private var scenePhase
 
@@ -21,6 +43,12 @@ struct MayApp: App {
                             await store.resumeGoogle()
                             store.pump()
                         }
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .mayBackgroundUploadsDidFinish)) { _ in
+                    Task {
+                        await store.resumeGoogle()
+                        store.pump()
                     }
                 }
                 .onReceive(refreshTimer) { _ in
