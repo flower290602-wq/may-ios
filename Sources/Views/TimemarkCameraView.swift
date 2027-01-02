@@ -751,12 +751,20 @@ private struct LiveCameraTimemarkStamp: View {
         config.timemarkFloor.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var unitText: String {
+        config.timemarkUnit.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var badgeText: String {
+        [floorText, unitText].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
     private var resolvedLocation: String? {
         location.resolvedAddress(for: config)
     }
 
     private var hasAnyContent: Bool {
-        config.timemarkShowDateTime || !floorText.isEmpty || resolvedLocation != nil
+        config.timemarkShowDateTime || !badgeText.isEmpty || resolvedLocation != nil
     }
 
     var body: some View {
@@ -783,12 +791,12 @@ private struct LiveCameraTimemarkStamp: View {
                     }
                 }
 
-                if !floorText.isEmpty {
+                if !badgeText.isEmpty {
                     HStack(spacing: 5) {
-                        Image(systemName: "building.2.fill")
+                        Image(systemName: floorText.isEmpty ? "house.fill" : "building.2.fill")
                             .font(.system(size: 11, weight: .bold))
                             .foregroundColor(accentYellow)
-                        Text(floorText)
+                        Text(badgeText)
                             .font(.system(size: 12.5, weight: .bold))
                             .foregroundColor(.white)
                             .lineLimit(1)
@@ -1121,64 +1129,113 @@ struct TimemarkCameraView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: Construction Floor & Site Address Bar
+    // MARK: Construction Floor, Unit & Site Address Bar
 
     private var constructionQuickBar: some View {
         let floor = store.config.timemarkFloor.trimmingCharacters(in: .whitespacesAndNewlines)
+        let unit = store.config.timemarkUnit.trimmingCharacters(in: .whitespacesAndNewlines)
         let activeAddress = location.resolvedAddress(for: store.config) ?? ""
 
-        return HStack(spacing: 8) {
-            HStack(spacing: 0) {
-                Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    if !store.config.timemarkEnabled {
-                        store.setTimemarkEnabled(true, silent: true)
+        return VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                HStack(spacing: 0) {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        if !store.config.timemarkEnabled {
+                            store.setTimemarkEnabled(true, silent: true)
+                        }
+                        store.stepTimemarkFloor(delta: -1)
+                    } label: {
+                        Image(systemName: "minus")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: 32, height: 34)
                     }
-                    store.stepTimemarkFloor(delta: -1)
-                } label: {
-                    Image(systemName: "minus")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundColor(.white)
-                        .frame(width: 32, height: 34)
-                }
 
-                Button {
-                    showTimemarkSheet = true
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "building.2.fill")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(floor.isEmpty ? .white.opacity(0.6) : accentYellow)
-                        Text(floor.isEmpty ? "Số tầng" : floor)
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(floor.isEmpty ? .white.opacity(0.75) : .white)
-                            .lineLimit(1)
+                    Button {
+                        showTimemarkSheet = true
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "building.2.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(floor.isEmpty ? .white.opacity(0.6) : accentYellow)
+                            Text(floor.isEmpty ? "Số tầng" : floor)
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(floor.isEmpty ? .white.opacity(0.75) : .white)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 4)
+                        .frame(maxWidth: .infinity, minHeight: 34, maxHeight: 34)
                     }
-                    .padding(.horizontal, 6)
-                    .frame(height: 34)
-                }
 
-                Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    if !store.config.timemarkEnabled {
-                        store.setTimemarkEnabled(true, silent: true)
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        if !store.config.timemarkEnabled {
+                            store.setTimemarkEnabled(true, silent: true)
+                        }
+                        store.stepTimemarkFloor(delta: 1)
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: 32, height: 34)
                     }
-                    store.stepTimemarkFloor(delta: 1)
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundColor(.white)
-                        .frame(width: 32, height: 34)
                 }
+                .background(Color.white.opacity(0.14), in: Capsule())
+
+                HStack(spacing: 0) {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        if !store.config.timemarkEnabled {
+                            store.setTimemarkEnabled(true, silent: true)
+                        }
+                        store.stepTimemarkUnit(delta: -1)
+                    } label: {
+                        Image(systemName: "minus")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(unit.isEmpty ? .white.opacity(0.35) : .white)
+                            .frame(width: 32, height: 34)
+                    }
+                    .disabled(unit.isEmpty)
+
+                    Button {
+                        showTimemarkSheet = true
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "house.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(unit.isEmpty ? .white.opacity(0.6) : accentYellow)
+                            Text(unit.isEmpty ? "Số căn" : unit)
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(unit.isEmpty ? .white.opacity(0.75) : .white)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 4)
+                        .frame(maxWidth: .infinity, minHeight: 34, maxHeight: 34)
+                    }
+
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        if !store.config.timemarkEnabled {
+                            store.setTimemarkEnabled(true, silent: true)
+                        }
+                        store.stepTimemarkUnit(delta: 1)
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: 32, height: 34)
+                    }
+                }
+                .background(Color.white.opacity(0.14), in: Capsule())
             }
-            .background(Color.white.opacity(0.14), in: Capsule())
 
             Button {
                 showTimemarkSheet = true
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "mappin.and.ellipse")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 11.5, weight: .semibold))
                         .foregroundColor(store.config.timemarkShowLocation ? accentYellow : .white.opacity(0.5))
 
                     Text(addressChipTitle(activeAddress: activeAddress))
@@ -1190,8 +1247,8 @@ struct TimemarkCameraView: View {
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundColor(.white.opacity(0.6))
                 }
-                .padding(.horizontal, 11)
-                .frame(height: 34)
+                .padding(.horizontal, 12)
+                .frame(height: 30)
                 .frame(maxWidth: .infinity)
                 .background(Color.white.opacity(0.14), in: Capsule())
             }
@@ -1412,6 +1469,7 @@ struct TimemarkConfigSheet: View {
     @StateObject private var addressSearch = AddressSearchService()
 
     @State private var customFloorInput: String = ""
+    @State private var customUnitInput: String = ""
     @State private var customAddressInput: String = ""
 
     private let floorColumns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 4)
@@ -1497,6 +1555,73 @@ struct TimemarkConfigSheet: View {
                         floorChip(title: "Không", value: "")
                         ForEach(FloorPresets.quickPicks, id: \.self) { label in
                             floorChip(title: label, value: label)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                Section("Số căn (tùy chọn)") {
+                    HStack(spacing: 10) {
+                        Text(store.config.timemarkUnit.isEmpty ? "Không dùng" : store.config.timemarkUnit)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(store.config.timemarkUnit.isEmpty ? .secondary : .primary)
+
+                        Spacer()
+
+                        if !store.config.timemarkUnit.isEmpty {
+                            Button("Bỏ") {
+                                store.setTimemarkUnit("")
+                                customUnitInput = ""
+                            }
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(MayTheme.danger)
+                            .buttonStyle(.borderless)
+                        }
+
+                        HStack(spacing: 4) {
+                            Button {
+                                store.stepTimemarkUnit(delta: -1)
+                                customUnitInput = store.config.timemarkUnit
+                            } label: {
+                                Image(systemName: "minus")
+                                    .frame(width: 30, height: 28)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(store.config.timemarkUnit.isEmpty)
+
+                            Button {
+                                store.stepTimemarkUnit(delta: 1)
+                                customUnitInput = store.config.timemarkUnit
+                            } label: {
+                                Image(systemName: "plus")
+                                    .frame(width: 30, height: 28)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        TextField("Nhập số căn (vd: 1205, Căn 05, CH08)", text: $customUnitInput)
+                            .submitLabel(.done)
+                            .onSubmit {
+                                store.setTimemarkUnit(customUnitInput)
+                                customUnitInput = store.config.timemarkUnit
+                            }
+
+                        if UnitPresets.normalize(customUnitInput) != store.config.timemarkUnit {
+                            Button("Đặt") {
+                                store.setTimemarkUnit(customUnitInput)
+                                customUnitInput = store.config.timemarkUnit
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .buttonStyle(.borderless)
+                        }
+                    }
+
+                    LazyVGrid(columns: floorColumns, spacing: 8) {
+                        unitChip(title: "Không", value: "")
+                        ForEach(UnitPresets.quickPicks, id: \.self) { label in
+                            unitChip(title: label, value: label)
                         }
                     }
                     .padding(.vertical, 4)
@@ -1603,11 +1728,17 @@ struct TimemarkConfigSheet: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("Ngày giờ · Vị trí · Tầng")
+            .navigationTitle("Timemark công trình")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Xong") {
+                        if customFloorInput.trimmingCharacters(in: .whitespacesAndNewlines) != store.config.timemarkFloor {
+                            store.setTimemarkFloor(customFloorInput)
+                        }
+                        if UnitPresets.normalize(customUnitInput) != store.config.timemarkUnit {
+                            store.setTimemarkUnit(customUnitInput)
+                        }
                         let trimmedAddr = customAddressInput.trimmingCharacters(in: .whitespacesAndNewlines)
                         if store.config.timemarkUseCustomAddress && !trimmedAddr.isEmpty && trimmedAddr != store.config.timemarkCustomAddress {
                             store.setTimemarkCustomAddress(trimmedAddr, remember: true)
@@ -1619,6 +1750,7 @@ struct TimemarkConfigSheet: View {
             }
             .onAppear {
                 customFloorInput = store.config.timemarkFloor
+                customUnitInput = store.config.timemarkUnit
                 customAddressInput = store.config.timemarkCustomAddress
                 if !store.config.timemarkUseCustomAddress {
                     location.prepareForCamera()
@@ -1626,6 +1758,29 @@ struct TimemarkConfigSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+    }
+
+    private func unitChip(title: String, value: String) -> some View {
+        let selected = store.config.timemarkUnit == value
+        return Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            store.setTimemarkUnit(value)
+            customUnitInput = value
+        } label: {
+            Text(title)
+                .font(.caption.weight(selected ? .semibold : .medium))
+                .foregroundColor(selected ? .white : .primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 7)
+                .padding(.horizontal, 4)
+                .background(
+                    selected ? MayTheme.accent : Color(.secondarySystemFill),
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+        }
+        .buttonStyle(.plain)
     }
 
     private func floorChip(title: String, value: String) -> some View {

@@ -475,8 +475,9 @@ enum MediaService {
         let accentYellow = UIColor(red: 1.0, green: 204 / 255, blue: 0, alpha: 1.0)
 
         // Subtle bottom gradient scrim for clean readability on bright backgrounds.
-        let hasFloor = (stamp.floor?.isEmpty == false)
-        let scrimHeight = shortEdge * (hasFloor ? 0.34 : 0.28)
+        let badgeText = stamp.locationBadgeText
+        let hasBadge = (badgeText != nil)
+        let scrimHeight = shortEdge * (hasBadge ? 0.34 : 0.28)
         let scrimRect = CGRect(x: 0, y: pixelSize.height - scrimHeight, width: pixelSize.width, height: scrimHeight)
         if let gradient = CGGradient(
             colorsSpace: CGColorSpaceCreateDeviceRGB(),
@@ -542,8 +543,8 @@ enum MediaService {
             bottomY = locY - shortEdge * 0.014
         }
 
-        // 2. Draw construction floor badge (e.g. "Tầng 5", "Hầm B1") cleanly above address.
-        if let floor = stamp.floor, !floor.isEmpty {
+        // 2. Draw construction floor & optional unit badge (e.g. "Tầng 5", "Tầng 5 · Căn 05", "Căn 1205") cleanly above address.
+        if let badgeText {
             let floorFont = UIFont.systemFont(ofSize: shortEdge * 0.027, weight: .bold)
             let floorAttrs: [NSAttributedString.Key: Any] = [
                 .font: floorFont,
@@ -555,7 +556,7 @@ enum MediaService {
             let padH = shortEdge * 0.016
             let padV = shortEdge * 0.008
             let maxFloorTextW = max(80, maxTextWidth - padH * 2 - iconSize - iconGap)
-            let textSize = (floor as NSString).boundingRect(
+            let textSize = (badgeText as NSString).boundingRect(
                 with: CGSize(width: maxFloorTextW, height: floorFont.lineHeight * 1.4),
                 options: [.usesLineFragmentOrigin, .usesFontLeading],
                 attributes: floorAttrs,
@@ -574,15 +575,16 @@ enum MediaService {
             bgPath.lineWidth = max(1.5, shortEdge * 0.0022)
             bgPath.stroke()
 
-            if let bldg = UIImage(systemName: "building.2.fill")?
+            let iconName = (stamp.floor?.isEmpty == false) ? "building.2.fill" : "house.fill"
+            if let icon = UIImage(systemName: iconName)?
                 .withTintColor(accentYellow, renderingMode: .alwaysOriginal) {
                 let iconY = badgeY + (badgeH - iconSize) / 2
-                bldg.draw(in: CGRect(x: margin + padH, y: iconY, width: iconSize, height: iconSize))
+                icon.draw(in: CGRect(x: margin + padH, y: iconY, width: iconSize, height: iconSize))
             }
 
             let textX = margin + padH + iconSize + iconGap
             let textY = badgeY + (badgeH - ceil(textSize.height)) / 2
-            (floor as NSString).draw(
+            (badgeText as NSString).draw(
                 in: CGRect(x: textX, y: textY, width: badgeW - (textX - margin) - padH + 2, height: ceil(textSize.height) + 2),
                 withAttributes: floorAttrs
             )

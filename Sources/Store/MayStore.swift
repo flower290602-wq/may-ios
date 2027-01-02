@@ -293,6 +293,16 @@ final class MayStore: ObservableObject {
         persistConfig()
     }
 
+    func setTimemarkUnit(_ raw: String) {
+        config.timemarkUnit = UnitPresets.normalize(raw)
+        persistConfig()
+    }
+
+    func stepTimemarkUnit(delta: Int) {
+        config.timemarkUnit = UnitPresets.step(config.timemarkUnit, delta: delta)
+        persistConfig()
+    }
+
     func setLightStorageMode(_ enabled: Bool) {
         config.lightStorageMode = enabled
         persistConfig()

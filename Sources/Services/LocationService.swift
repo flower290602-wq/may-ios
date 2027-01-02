@@ -6,12 +6,20 @@ struct TimemarkStamp: Sendable {
     let date: Date
     let showDateTime: Bool
     let floor: String?
+    let unit: String?
     let address: String?
     let coordinateText: String?
 
+    var locationBadgeText: String? {
+        let parts = [floor, unit]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
     var hasVisibleContent: Bool {
         showDateTime
-            || (floor?.isEmpty == false)
+            || locationBadgeText != nil
             || (address?.isEmpty == false)
             || (coordinateText?.isEmpty == false)
     }
@@ -90,6 +98,9 @@ final class LocationService: NSObject, ObservableObject {
         let floorTrimmed = config.timemarkFloor.trimmingCharacters(in: .whitespacesAndNewlines)
         let floorValue: String? = floorTrimmed.isEmpty ? nil : floorTrimmed
 
+        let unitTrimmed = config.timemarkUnit.trimmingCharacters(in: .whitespacesAndNewlines)
+        let unitValue: String? = unitTrimmed.isEmpty ? nil : unitTrimmed
+
         var addrValue: String? = nil
         var coordValue: String? = nil
 
@@ -116,6 +127,7 @@ final class LocationService: NSObject, ObservableObject {
             date: Date(),
             showDateTime: config.timemarkShowDateTime,
             floor: floorValue,
+            unit: unitValue,
             address: addrValue,
             coordinateText: coordValue
         )

@@ -118,12 +118,13 @@ struct AppConfig: Codable, Equatable {
     var timemarkCustomAddress: String = ""
     var timemarkSavedAddresses: [String] = []
     var timemarkFloor: String = ""
+    var timemarkUnit: String = ""
     var lightStorageMode: Bool = true
 
     enum CodingKeys: String, CodingKey {
         case albums, album, drives, target, googleClientID, renewalReminderEnabled
         case timemarkEnabled, timemarkShowDateTime, timemarkShowLocation
-        case timemarkUseCustomAddress, timemarkCustomAddress, timemarkSavedAddresses, timemarkFloor
+        case timemarkUseCustomAddress, timemarkCustomAddress, timemarkSavedAddresses, timemarkFloor, timemarkUnit
         case lightStorageMode
     }
 
@@ -144,6 +145,7 @@ struct AppConfig: Codable, Equatable {
         timemarkCustomAddress = try c.decodeIfPresent(String.self, forKey: .timemarkCustomAddress) ?? ""
         timemarkSavedAddresses = try c.decodeIfPresent([String].self, forKey: .timemarkSavedAddresses) ?? []
         timemarkFloor = try c.decodeIfPresent(String.self, forKey: .timemarkFloor) ?? ""
+        timemarkUnit = try c.decodeIfPresent(String.self, forKey: .timemarkUnit) ?? ""
         lightStorageMode = try c.decodeIfPresent(Bool.self, forKey: .lightStorageMode) ?? true
     }
 }
@@ -183,6 +185,49 @@ enum FloorPresets {
             }
         }
         return delta >= 0 ? "Tầng 1" : "Hầm B1"
+    }
+}
+
+enum UnitPresets {
+    static let quickPicks: [String] = (1...20).map { String(format: "Căn %02d", $0) }
+
+    static func normalize(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if trimmed.allSatisfy({ $0.isASCII && $0.isNumber }) {
+            return "Căn \(trimmed)"
+        }
+        return trimmed
+    }
+
+    static func step(_ current: String, delta: Int) -> String {
+        let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return delta > 0 ? "Căn 01" : ""
+        }
+        // Bump trailing digits while preserving prefix and zero-padding (e.g. "Căn 05", "Căn 1205", "CH08", "A12-05").
+        var idx = trimmed.endIndex
+        while idx > trimmed.startIndex {
+            let prev = trimmed.index(before: idx)
+            if trimmed[prev].isASCII && trimmed[prev].isNumber {
+                idx = prev
+            } else {
+                break
+            }
+        }
+        let digitPart = String(trimmed[idx...])
+        if !digitPart.isEmpty, let num = Int(digitPart) {
+            let nextNum = num + delta
+            if nextNum <= 0 {
+                return ""
+            }
+            let clamped = min(99_999, nextNum)
+            let prefix = String(trimmed[..<idx])
+            let width = digitPart.count
+            let formatted = String(format: "%0\(width)d", clamped)
+            return "\(prefix)\(formatted)"
+        }
+        return delta > 0 ? "Căn 01" : ""
     }
 }
 

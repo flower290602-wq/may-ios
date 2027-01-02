@@ -375,7 +375,7 @@ private struct AdvancedSettingsView: View {
                     showTimemarkConfig = true
                 } label: {
                     HStack {
-                        Text("Địa chỉ & số tầng")
+                        Text("Địa chỉ, tầng & căn")
                             .foregroundColor(.primary)
                         Spacer()
                         Text(timemarkSummary)
@@ -417,6 +417,8 @@ private struct AdvancedSettingsView: View {
         var parts: [String] = []
         let floor = store.config.timemarkFloor.trimmingCharacters(in: .whitespacesAndNewlines)
         if !floor.isEmpty { parts.append(floor) }
+        let unit = store.config.timemarkUnit.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !unit.isEmpty { parts.append(unit) }
         if store.config.timemarkUseCustomAddress && !store.config.timemarkCustomAddress.isEmpty {
             parts.append(store.config.timemarkCustomAddress)
         } else {
